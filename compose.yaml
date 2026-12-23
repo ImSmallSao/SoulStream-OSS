@@ -1,0 +1,17 @@
+services:
+  soulstream:
+    build: .
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PORT:-3000}:3000"
+    environment:
+      BASE_PATH: ${BASE_PATH:-/}
+      PROXY_STRIPS_PREFIX: "${PROXY_STRIPS_PREFIX:-false}"
+      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-51200}
+      HW_ACCEL: ${HW_ACCEL:-auto}
+    volumes:
+      - soul-data:/data
+      - ${MEDIA_PATH:-./media}:/media:ro
+volumes:
+  soul-data:

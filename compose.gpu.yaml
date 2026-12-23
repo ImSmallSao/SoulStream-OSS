@@ -1,0 +1,6 @@
+services:
+  soulstream:
+    devices:
+      - "${VAAPI_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    group_add:
+      - "${RENDER_GID:?Set RENDER_GID to the render device group ID}"

@@ -1,0 +1,95 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-dark-900 text-white antialiased;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  * {
+    @apply scrollbar-thin;
+  }
+}
+
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: #404040 transparent;
+  }
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: #404040;
+    border-radius: 3px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+    background: #555;
+  }
+}
+
+/* Reserve the header and invitation bar before fitting the video. */
+.watch-room { height: 100vh; height: 100dvh; }
+.watch-player { position: relative; flex: 1 1 0%; min-height: 0; overflow: hidden; }
+.watch-surface { position: absolute; inset: 0; touch-action: manipulation; }
+.watch-surface video { touch-action: none; }
+.watch-panel { width: min(20rem, 35vw); }
+.watch-toggle { display: none; }
+.handheld .watch-toggle { display: block; }
+.handheld .watch-main:not(.panel-open) .watch-panel { display: none; }
+@media (max-width: 900px), (orientation: portrait) {
+  .watch-toggle { display: block; }
+  .watch-main:not(.panel-open) .watch-panel { display: none; }
+}
+@media (orientation: portrait), (max-width: 560px) {
+  .watch-main { flex-direction: column; }
+  .watch-panel { flex: 1; width: 100%; border-left: none; }
+  .watch-main.panel-open .watch-stage { flex: 0 0 min(calc(56.25vw + 49px), 58%); }
+}
+.watch-player.expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  width: 100%;
+  height: 100%;
+}
+@media (orientation: portrait) {
+  .watch-player.expanded.android .watch-surface {
+    inset: 0 auto auto 100%;
+    width: 100vh;
+    width: 100dvh;
+    height: 100vw;
+    transform-origin: top left;
+    transform: rotate(90deg);
+  }
+}
+.watch-surface { container-type: size; }
+@container (max-width: 550px) {
+  .volume-slider { display: none; }
+}
+@container (max-width: 740px) {
+  .subtitle-shortcut { display: none; }
+}
+.caption-layer {
+  position: absolute;
+  inset: 2% 3% 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  justify-content: safe flex-end;
+  pointer-events: none;
+  text-align: center;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  font-weight: 600;
+  text-shadow: 0 1px 4px #000, 1px 1px 2px #000, -1px -1px 2px #000;
+}
+.caption-layer span { flex-shrink: 0; }

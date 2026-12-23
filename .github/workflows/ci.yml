@@ -1,0 +1,26 @@
+name: Validate
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci --prefix server && npm ci --prefix web
+      - run: npm run build --prefix web
+      - run: node --test tests/*.test.js
+      - run: RENDER_GID=109 docker compose -f compose.yaml -f compose.gpu.yaml config -q
+      - run: docker compose up --build --wait --wait-timeout 100
+      - run: |
+          curl -fsS http://127.0.0.1:3000/api/health
+          curl -fsS http://127.0.0.1:3000/ | grep -q '<div id="root">'
+          docker compose exec -T soulstream test -s /data/initial-admin.txt
+      - if: failure()
+        run: docker compose logs --tail=100
+      - if: always()
+        run: docker compose down
