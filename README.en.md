@@ -12,6 +12,18 @@ Watch your own movies together in two browsers. One Linux server hosts the libra
 
 ## Run with Docker Compose
 
+Download the [prebuilt release](https://github.com/ImSmallSao/SoulStream-OSS/releases/latest) in an empty directory on a Linux x86-64 host with Docker Compose installed.
+
+```sh
+curl -fL https://github.com/ImSmallSao/SoulStream-OSS/releases/latest/download/compose.yaml -o compose.yaml
+docker compose up -d --wait
+docker compose exec -T soulstream cat /data/initial-admin.txt
+```
+
+Open [the local site](http://127.0.0.1:3000/) and sign in as `admin` using the generated password. For VAAPI support, also download compose.gpu.yaml from the matching source release.
+
+### Build from source
+
 From the project directory on a Linux x86-64 host with Docker and Compose installed, run the following commands. The first build requires internet access.
 
 ```sh

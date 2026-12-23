@@ -23,6 +23,18 @@
 
 ## 快速启动
 
+**推荐使用[预构建镜像](https://github.com/ImSmallSao/SoulStream-OSS/releases/latest)**。在安装了 Docker Compose 的 Linux x86-64 主机上新建空目录，在其中运行以下命令。
+
+```sh
+curl -fL https://github.com/ImSmallSao/SoulStream-OSS/releases/latest/download/compose.yaml -o compose.yaml
+docker compose up -d --wait
+docker compose exec -T soulstream cat /data/initial-admin.txt
+```
+
+打开 [本机页面](http://127.0.0.1:3000/)，使用账号 `admin` 和随机密码登录。若要使用下面的核显扩展配置，请同时从对应版本的源码中取得 `compose.gpu.yaml`。
+
+### 从源码构建
+
 目标环境为 Linux x86-64，已安装 Docker 和 Compose 插件。在源码根目录执行以下命令。首次构建需联网下载镜像和依赖。
 
 ```sh
