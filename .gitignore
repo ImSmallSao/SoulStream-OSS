@@ -21,3 +21,8 @@ initial-admin.txt
 *.ass
 *.vtt
 backup-*/
+
+__pycache__/
+*.py[cod]
+*.tar.gz
+.venv/

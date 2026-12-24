@@ -1,9 +1,11 @@
+import logo from '../../logo.svg'
+import {Menu} from '../Cinema'
 import { useState, useEffect } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../../stores/authStore'
 import api from '../../utils/api'
 
-export default function AppLayout({ children }) {
+export default function AppLayout({ children, tools, actions }) {
   const { user, logout } = useAuthStore()
   const navigate = useNavigate()
   const [announcement, setAnnouncement] = useState('')
@@ -38,48 +40,22 @@ export default function AppLayout({ children }) {
         </div>
       )}
 
-      {/* 顶部导航 */}
-      <header className="sticky top-0 z-50 bg-dark-800/90 backdrop-blur border-b border-dark-700">
-        <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-accent rounded-lg flex items-center justify-center">
-              <span className="text-white font-bold text-sm">S</span>
-            </div>
-            <span className="text-lg font-bold tracking-tight">{siteName}</span>
-          </Link>
-
-          <div className="flex items-center gap-4">
-            {user && (
-              <>
-                {(user.role === 'admin' || user.role === 'reviewer') && (
-                  <Link to="/admin" className="text-sm text-yellow-400 hover:text-yellow-300">
-                    管理后台
-                  </Link>
-                )}
-                <Link to="/change-password" className="text-sm text-gray-400 hover:text-white">
-                  修改密码
-                </Link>
-                <span className="text-sm text-gray-400 hidden sm:block">
-                  {user.username}
-                  {user.role === 'admin' && <span className="ml-1 text-xs text-yellow-400">[管理员]</span>}
-                  {user.role === 'reviewer' && <span className="ml-1 text-xs text-blue-400">[审核员]</span>}
-                </span>
-                <button
-                  onClick={handleLogout}
-                  className="text-sm text-gray-400 hover:text-white transition-colors"
-                >
-                  退出
-                </button>
-              </>
-            )}
+      <div className="ss-home">
+        <header className="ss-header">
+          <Link to="/" className="ss-brand"><img src={logo} alt=""/>{siteName}</Link>
+          <div className="ss-tools">
+            {tools}
+            <Menu label="个人菜单" trigger={<span className="ss-avatar">{user?.username?.slice(0,1).toUpperCase()}</span>}>
+              <strong>{user?.username}</strong>
+              {actions}
+              {['admin','reviewer'].includes(user?.role) && <Link to={user.role==='admin'?'/admin':'/admin/videos'}>管理后台</Link>}
+              <Link to="/change-password">修改密码</Link>
+              <button onClick={handleLogout}>退出登录</button>
+            </Menu>
           </div>
-        </div>
-      </header>
-
-      {/* 主内容 */}
-      <main className="max-w-7xl mx-auto px-4 py-6">
-        {children}
-      </main>
+        </header>
+        <main>{children}</main>
+      </div>
     </div>
   )
 }

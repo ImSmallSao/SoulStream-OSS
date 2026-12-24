@@ -130,7 +130,7 @@ const roomStates = new Map();
 function snapshot(state, action) {
   const serverTime = Date.now();
   const elapsed = state.status === 'playing' ? Math.max(0, serverTime - state.lastSyncTime) / 1000 : 0;
-  return { action, status: state.status, currentTime: state.currentTime + elapsed, serverTime };
+  return { action, revision:state.revision, waitingFor:state.hold?.userId, autoWait:state.autoWait, status: state.status, currentTime: state.currentTime + elapsed, serverTime };
 }
 
 setInterval(() => {
@@ -140,6 +140,23 @@ setInterval(() => {
     }
   }
 }, 2000);
+
+// Checkpoint the room clock for each active viewer. Never take a seek from a heartbeat.
+function checkpoint(state,userId,position,force=false){
+  const now=Date.now()
+  if(!force && now-(state.history.get(userId)||0)<10000)return
+  state.history.set(userId,now)
+  const db=getDb()
+  const duration=db.prepare('SELECT duration FROM videos WHERE id=?').get(state.videoId)?.duration
+  if(!Number.isFinite(position) || !(duration>0))return
+  if(position<2 || duration-position<Math.min(30,duration*.05)){
+    db.prepare('DELETE FROM watch_history WHERE user_id=? AND video_id=?').run(userId,state.videoId)
+    return
+  }
+  db.prepare(`INSERT INTO watch_history(user_id,video_id,position,updated_at) VALUES(?,?,?,?)
+    ON CONFLICT(user_id,video_id) DO UPDATE SET position=excluded.position,updated_at=excluded.updated_at`)
+    .run(userId,state.videoId,position,now)
+}
 
 // Independent deadlines: other viewers coming and going must not reset host grace.
 const emptyTimers=new Map()
@@ -155,7 +172,7 @@ function transferHost(id,owner){
     ORDER BY m.joined_at,m.id LIMIT 1`).get(id)
   if(!next)return
   const changed=db.transaction(()=>{
-    const updated=db.prepare(`UPDATE rooms SET owner_id=? WHERE id=? AND owner_id=?
+    const updated=db.prepare(`UPDATE rooms SET partner_id=CASE WHEN partner_id IS NOT NULL THEN owner_id END,owner_id=? WHERE id=? AND owner_id=?
       AND NOT EXISTS(SELECT 1 FROM room_members WHERE room_id=? AND user_id=? AND is_online=1)`)
       .run(next.user_id,id,owner,id,owner)
     if(!updated.changes)return false
@@ -169,6 +186,38 @@ function transferHost(id,owner){
   io.to('room:'+id).emit('room:host_changed',{newHostId:next.user_id,newHostName:next.username})
 }
 
+const live=require('./live')
+const buffering=require('./roomBuffer')(io,getDb(),roomStates,snapshot,(id,state,action,p)=>{
+  live.note(id,state,action,p)
+  if(action==='timeout')live.releaseRoom(id,true)
+})
+function cleanupRoom(id){
+  live.note(id,roomStates.get(id),'leave')
+  live.releaseRoom(id)
+  buffering.cancel(roomStates.get(id))
+  roomStates.delete(id)
+  cancelTimer(hostTimers,id)
+  cancelTimer(emptyTimers,id)
+  io.to('room:'+id).emit('error',{code:'ROOM_NOT_FOUND',message:'房间已关闭'})
+  io.in('room:'+id).socketsLeave('room:'+id)
+}
+function scheduleEmpty(id,ms){
+  cancelTimer(emptyTimers,id)
+  emptyTimers.set(id,setTimeout(()=>{
+    emptyTimers.delete(id)
+    if(getDb().prepare('SELECT 1 FROM room_members WHERE room_id=? AND is_online=1').get(id))return
+    getDb().prepare('DELETE FROM rooms WHERE id=?').run(id)
+    cleanupRoom(id)
+  },ms))
+}
+app.locals.roomCreated=id=>scheduleEmpty(id,120000)
+app.locals.roomClosed=cleanupRoom
+// Socket ids are local to a single process. Give rejoining clients a grace period.
+getDb().exec("UPDATE room_members SET is_online=0,socket_id=NULL; UPDATE rooms SET status='paused' WHERE status='playing'")
+for(const {id,owner_id} of getDb().prepare('SELECT id,owner_id FROM rooms').all()){
+  scheduleEmpty(id,120000)
+  hostTimers.set(id,setTimeout(()=>{hostTimers.delete(id);transferHost(id,owner_id)},30000))
+}
 function depart(id,userId,explicit,socketId){
   const db=getDb()
   const member=db.prepare('SELECT * FROM room_members WHERE room_id=? AND user_id=?').get(id,userId)
@@ -176,6 +225,11 @@ function depart(id,userId,explicit,socketId){
   const room=db.prepare('SELECT owner_id FROM rooms WHERE id=?').get(id)
   if(!room)return
   if(member.is_online){
+    const state=roomStates.get(id)
+    if(state?.status==='playing' && state.history.has(userId))
+      checkpoint(state,userId,snapshot(state,'leave').currentTime,true)
+    state?.history.delete(userId)
+    live.release(member.socket_id)
     db.prepare('UPDATE room_members SET is_online=0,socket_id=NULL WHERE id=?').run(member.id)
     io.sockets.sockets.get(member.socket_id)?.leave('room:'+id)
     const user=db.prepare('SELECT username FROM users WHERE id=?').get(userId)
@@ -190,15 +244,11 @@ function depart(id,userId,explicit,socketId){
       transferHost(id,userId)
     },30000))
   }
-  const occupied=()=>db.prepare('SELECT 1 FROM room_members WHERE room_id=? AND is_online=1').get(id)
-  if(!occupied() && !emptyTimers.has(id)){
-    emptyTimers.set(id,setTimeout(()=>{
-      emptyTimers.delete(id)
-      if(occupied())return
-      cancelTimer(hostTimers,id)
-      db.prepare('DELETE FROM rooms WHERE id=?').run(id)
-      roomStates.delete(id)
-    },5000))
+  buffering.check(id)
+  if(!db.prepare('SELECT 1 FROM room_members WHERE room_id=? AND is_online=1').get(id)){
+    live.note(id,roomStates.get(id),'leave')
+    live.releaseRoom(id)
+    scheduleEmpty(id,5000)
   }
 }
 app.locals.leaveRoom=(id,userId)=>depart(id,userId,true)
@@ -229,8 +279,10 @@ io.on('connection', async (socket) => {
       return socket.emit('error', { code: 'ROOM_NOT_FOUND', message: '房间不存在' });
     }
 
+    if(room.partner_id && room.partner_id!==user.userId && room.owner_id!==user.userId)
+      return socket.emit('error',{code:'FORBIDDEN',message:'仅限指定的两人加入'})
     // 私密房间校验密码
-    if (room.is_private && room.owner_id !== user.userId && (!room.password || room.password !== password)) {
+    if (room.is_private && room.owner_id !== user.userId && room.partner_id !== user.userId && (!room.password || room.password !== password)) {
       return socket.emit('error', { code: 'WRONG_PASSWORD', message: '房间密码错误' });
     }
 
@@ -238,6 +290,12 @@ io.on('connection', async (socket) => {
     const existing = db.prepare('SELECT * FROM room_members WHERE room_id = ? AND user_id = ?')
       .get(roomId, user.userId);
 
+    if(existing?.socket_id && existing.socket_id!==socket.id){
+      live.release(existing.socket_id)
+      const previous=io.sockets.sockets.get(existing.socket_id)
+      previous?.leave('room:'+roomId)
+      previous?.emit('room:replaced',{roomId})
+    }
     if (existing) {
       db.prepare('UPDATE room_members SET socket_id = ?, is_online = 1 WHERE id = ?')
         .run(socket.id, existing.id);
@@ -256,7 +314,7 @@ io.on('connection', async (socket) => {
     // 初始化房间状态
     if (!roomStates.has(roomId)) {
       roomStates.set(roomId, {
-        status: room.status,
+        autoWait:room.auto_wait!==0, videoId:room.video_id, history:new Map(), revision:0, status: room.status,
         currentTime: room.current_time,
         lastSyncTime: Date.now(),
         ownerId: room.owner_id
@@ -265,12 +323,13 @@ io.on('connection', async (socket) => {
 
     const state = roomStates.get(roomId);
 
+    buffering.joined(roomId,socket.id)
     // 获取成员列表
     const members = db.prepare(`
       SELECT rm.user_id, rm.role, rm.is_online, u.username, u.avatar
       FROM room_members rm
       JOIN users u ON rm.user_id = u.id
-      WHERE rm.room_id = ?
+      WHERE rm.room_id = ? AND rm.is_online = 1
       ORDER BY rm.joined_at
     `).all(roomId);
 
@@ -279,7 +338,7 @@ io.on('connection', async (socket) => {
       roomId,
       ...snapshot(state, 'join'),
       videoUrl: config.base + '/streams/' + room.video_id + '/master.m3u8',
-      videoTitle: db.prepare('SELECT title FROM videos WHERE id = ?').get(room.video_id)?.title,
+      videoTitle: require('./movieInfo').name(db,room.video_id),
       isHost: room.owner_id === user.userId,
       allowSeek: Boolean(room.allow_seek),
       members
@@ -311,6 +370,13 @@ io.on('connection', async (socket) => {
     if (typeof reply === 'function') reply();
   });
 
+  // Refresh after a backgrounded tab wakes up, without rejoining the room.
+  socket.on('player:snapshot',({roomId}={})=>{
+    if(!Number.isSafeInteger(roomId) || !socket.rooms.has('room:'+roomId))return
+    const state=roomStates.get(roomId)
+    if(state)socket.emit('player:sync',snapshot(state,'refresh'))
+  })
+
   socket.on('room:seek-permission', ({roomId,allowed}={})=>{
     if(!Number.isSafeInteger(roomId)||typeof allowed!=='boolean'||!socket.rooms.has('room:'+roomId))return
     const result=getDb().prepare('UPDATE rooms SET allow_seek=? WHERE id=? AND owner_id=?')
@@ -339,6 +405,13 @@ io.on('connection', async (socket) => {
 
     // Only an authorized seek can move the timeline on behalf of a guest.
     if (guest && action !== 'seek') currentTime = snapshot(state, action).currentTime;
+    const hold=state.hold
+    if(hold && action!=='seek')currentTime=state.currentTime
+    state.ignoreUntil=hold && action==='play' ? Date.now()+5000 : 0
+    if(hold && action==='seek')buffering.begin(roomId,state,hold.userId)
+    else buffering.cancel(state)
+    if(hold && action!=='seek')live.note(roomId,state,action)
+    if(action!=='play')live.releaseRoom(roomId,true)
     const now = Date.now();
 
     switch (action) {
@@ -363,6 +436,11 @@ io.on('connection', async (socket) => {
     db.prepare('UPDATE rooms SET status = ?, current_time = ? WHERE id = ?')
       .run(state.status, state.currentTime, roomId);
 
+    if(action!=='play'){
+      for(const m of db.prepare('SELECT user_id FROM room_members WHERE room_id=? AND is_online=1').all(roomId))
+        checkpoint(state,m.user_id,state.currentTime,true)
+    }
+
     // 广播给房间内所有人
     io.to(`room:${roomId}`).emit('player:sync', {
       ...snapshot(state, action),
@@ -372,18 +450,18 @@ io.on('connection', async (socket) => {
     console.log(`[Socket] Room ${roomId} ${action} at ${currentTime}s by ${user.username}`);
   });
 
-  // 心跳
-  socket.on('player:heartbeat', ({ roomId, currentTime, isBuffering }) => {
-    if (!isRoomMember(roomId, user.userId)) {
-      return socket.emit('error', { code: 'NOT_IN_ROOM', message: '不在该房间中' });
-    }
-    socket.to(`room:${roomId}`).emit('member:state', {
-      userId: user.userId,
-      username: user.username,
-      currentTime,
-      isBuffering
-    });
-  });
+  socket.on('player:heartbeat',p=>{
+    const state=roomStates.get(p?.roomId)
+    if(!state || state.revision!==p.revision || !socket.rooms.has('room:'+p.roomId))return
+    if(state.status==='playing' || state.hold)
+      live.heartbeat(socket.id,p.roomId,p,snapshot(state,'progress').currentTime,!!state.hold)
+    buffering.report(socket,user,p)
+    if(state.status!=='playing' || state.revision!==p.revision || p.isBuffering || p.loading ||
+       !Number.isFinite(p.currentTime))return
+    const position=snapshot(state,'progress').currentTime
+    if(position>=2 && Math.abs(position-p.currentTime)<3)checkpoint(state,user.userId,position)
+  })
+  socket.on('room:auto-wait',p=>buffering.toggle(socket,user,p))
 
   // 聊天消息
   socket.on('chat:message', ({ roomId, content }) => {

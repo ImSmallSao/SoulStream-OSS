@@ -10,6 +10,9 @@ services:
       PROXY_STRIPS_PREFIX: "${PROXY_STRIPS_PREFIX:-false}"
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-51200}
       HW_ACCEL: ${HW_ACCEL:-auto}
+      LIVE_MAX_WORKERS: ${LIVE_MAX_WORKERS:-2}
+      LIVE_CACHE_MIB: ${LIVE_CACHE_MIB:-224}
+      LIVE_PREFETCH_SECONDS: ${LIVE_PREFETCH_SECONDS:-88}
     volumes:
       - soul-data:/data
       - ${MEDIA_PATH:-./media}:/media:ro

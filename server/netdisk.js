@@ -176,7 +176,7 @@ function create({db,root=ROOT,allowed,streams,prepare}) {
     } catch(e) {fs.closeSync(fd);throw e}
   }
 
-  let running=false
+  let running=false, completed=0
   async function drain() {
     if(running) return
     running=true
@@ -209,6 +209,7 @@ function create({db,root=ROOT,allowed,streams,prepare}) {
           db.prepare('UPDATE disk_sources SET job=?,note=? WHERE video_id=?').run(failed?'error':'done',failed?'检查原片、编码或磁盘空间':'',id)
           if(failed) db.prepare("UPDATE videos SET status='error' WHERE id=? AND status!='ready'").run(id)
         }
+        completed++
       }
     } finally {running=false}
   }
@@ -258,6 +259,7 @@ function create({db,root=ROOT,allowed,streams,prepare}) {
       videos:db.prepare("SELECT id,title FROM library_videos WHERE status='ready' ORDER BY id DESC").all()
     }))
   }
-  return {pin,start,register,preview,commit,drain,list,relink,rows,state}
+  return {pin,start,register,preview,commit,drain,list,relink,rows,state,
+    get revision(){return completed}}
 }
 module.exports={create,suggest}

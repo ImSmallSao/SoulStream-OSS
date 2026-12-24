@@ -16,14 +16,14 @@ export default function AdminDashboard() {
   }, [])
 
   const cards = stats ? [
-    { label: '总用户数', value: stats.userCount, color: 'text-blue-400', icon: '👥' },
-    { label: '管理员数', value: stats.adminCount, color: 'text-yellow-400', icon: '👑' },
-    { label: '封禁用户', value: stats.bannedCount, color: 'text-red-400', icon: '🚫' },
-    { label: '视频总数', value: stats.videoCount, color: 'text-green-400', icon: '🎬' },
-    { label: '待审核视频', value: stats.pendingVideoCount, color: 'text-orange-400', icon: '⏳' },
-    { label: '房间总数', value: stats.roomCount, color: 'text-purple-400', icon: '🏠' },
-    { label: '活跃房间', value: stats.activeRoomCount, color: 'text-pink-400', icon: '📺' },
-    { label: '可用邀请码', value: stats.inviteCount, color: 'text-cyan-400', icon: '🎟️' },
+    { label: '总用户数', value: stats.userCount },
+    { label: '管理员数', value: stats.adminCount },
+    { label: '封禁用户', value: stats.bannedCount },
+    { label: '视频总数', value: stats.videoCount },
+    { label: '待审核视频', value: stats.pendingVideoCount },
+    { label: '房间总数', value: stats.roomCount },
+    { label: '活跃房间', value: stats.activeRoomCount },
+    { label: '可用邀请码', value: stats.inviteCount },
   ] : []
 
   return (
@@ -37,10 +37,9 @@ export default function AdminDashboard() {
           {cards.map(card => (
             <div key={card.label} className="bg-dark-800 rounded-xl p-4 border border-dark-700">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-gray-500">{card.label}</span>
-                <span className="text-xl">{card.icon}</span>
+                <span className="text-sm text-gray-400">{card.label}</span>
               </div>
-              <div className={`text-2xl font-bold ${card.color}`}>{card.value}</div>
+              <div className="text-2xl font-semibold tabular-nums">{card.value}</div>
             </div>
           ))}
         </div>

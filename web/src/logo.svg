@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="SoulStream">
+ <defs>
+  <linearGradient id="r" x2="1" y2="1">
+   <stop stop-color="#ff795c"/><stop offset=".53" stop-color="#ff324d"/><stop offset="1" stop-color="#ba105e"/>
+  </linearGradient>
+ </defs>
+ <rect x="2" y="2" width="116" height="116" rx="31" fill="#15121f"/>
+ <path d="M60 98 23 61C-2 32 34 4 60 32 86 4 122 32 97 61Z" fill="url(#r)"/>
+ <path d="M44 44Q44 40 48 42L69 55Q74 58 69 61L48 74Q44 76 44 72Z" fill="white"/>
+ <path d="M69 45 86 56Q89 58 86 60L69 71" stroke="#fff" fill="none" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

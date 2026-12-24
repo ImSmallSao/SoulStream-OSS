@@ -58,9 +58,17 @@ export function openOriginal(video,room,position,onFail,onInfo) {
       buffer.timestampOffset=Number(response.headers.get('X-Start-Time'))||0
       const reader=response.body.getReader()
       const update=fn=>new Promise((resolve,reject)=>{
-        buffer.addEventListener('updateend',resolve,{once:true})
-        buffer.addEventListener('error',reject,{once:true})
-        fn()
+        function finish(e){
+          buffer.removeEventListener('updateend',finish)
+          buffer.removeEventListener('error',finish)
+          buffer.removeEventListener('abort',finish)
+          state.controller.signal.removeEventListener('abort',finish)
+          if(e.type==='updateend')resolve()
+          else reject(e)
+        }
+        for(const name of ['updateend','error','abort'])buffer.addEventListener(name,finish)
+        state.controller.signal.addEventListener('abort',finish)
+        try{fn()}catch(e){finish(e)}
       })
       while(session===state){
         if(media.streaming===false || buffered(video,video.currentTime)>18){await wait(300);continue}
@@ -89,7 +97,8 @@ export function openOriginal(video,room,position,onFail,onInfo) {
   video.addEventListener('seeking',seek)
   video.addEventListener('canplay',ready)
   video.addEventListener('error',fail)
-  api.post('/'+prefix).then(({data})=>{
+  const ticket=new AbortController()
+  api.post('/'+prefix,{}, {signal:ticket.signal,timeout:18000}).then(({data})=>{
     if(disposed)return
     meta=data
     onInfo(data)
@@ -97,6 +106,7 @@ export function openOriginal(video,room,position,onFail,onInfo) {
   }).catch(fail)
   return ()=>{
     disposed=true
+    ticket.abort()
     clearTimeout(seekTimer)
     video.removeEventListener('seeking',seek)
     video.removeEventListener('canplay',ready)

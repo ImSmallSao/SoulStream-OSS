@@ -56,8 +56,11 @@ test('外部媒体只读引用、目录隔离、批量转码和字幕关联',asy
   await disk.drain()
   const manifest=streams+'/'+id+'/subtitles/index.json'
   assert.equal(JSON.parse(fs.readFileSync(manifest)).tracks.length,1)
+  const revision=disk.revision
+  assert.ok(revision>0)
   assert.equal(disk.commit({paths:[sub],targets:{[sub]:id},labels:{[sub]:'测试字幕'}},1).attached,1)
   await disk.drain()
+  assert.equal(disk.revision,revision+1)
   assert.match(JSON.parse(fs.readFileSync(manifest)).tracks[0].label,/测试字幕/)
   const selection=['电影']
   const stale=disk.preview(selection)

@@ -1,12 +1,17 @@
-import { withBase } from '../utils/path'
+import AppLayout from '../components/Layout/AppLayout'
+import {Cover,Icon,Menu,Sheet,duration,quality} from '../components/Cinema'
 import TranscodePanel from './TranscodePanel'
 import ScanImportModal from './ScanImportModal'
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { videoApi, roomApi } from '../utils/api'
+import api, { videoApi, roomApi } from '../utils/api'
 import { useAuthStore } from '../stores/authStore'
 
-const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
+function metadata(v){
+  const tracks=v.subtitles||[]
+  const subs=tracks.some(t=>/中|汉|國|简|繁|zh|chi/i.test(t))?'中文字幕':tracks.length?tracks.length+' 条字幕':''
+  return [v.year,quality(v),duration(v.duration),subs].filter(Boolean).join('　·　')
+}
 
 export default function HomePage() {
   const [tab, setTab] = useState('videos')
@@ -22,12 +27,14 @@ export default function HomePage() {
   const [showCreateRoom, setShowCreateRoom] = useState(false)
   const [showCreateFolder, setShowCreateFolder] = useState(false)
   const [showScanImport, setShowScanImport] = useState(false)
+  const [subtitleTarget,setSubtitleTarget]=useState(null)
   const [uploadFile, setUploadFile] = useState(null)
   const [uploadProgress, setUploadProgress] = useState(0)
+  const [limitMB,setLimitMB]=useState(null)
   const [uploadTitle, setUploadTitle] = useState('')
   const [selectedVideo, setSelectedVideo] = useState(null)
   const [roomName, setRoomName] = useState('')
-  const [isPrivate, setIsPrivate] = useState(false)
+
   const [roomPassword, setRoomPassword] = useState('')
   const navigate = useNavigate()
   const user = useAuthStore((s) => s.user)
@@ -39,7 +46,7 @@ export default function HomePage() {
   const [selectedFolderId, setSelectedFolderId] = useState(null)
   const [uploadFolderId, setUploadFolderId] = useState(1)
   const [newFolderName, setNewFolderName] = useState('')
-  const [contextMenu, setContextMenu] = useState(null)
+  const [listError,setListError]=useState(false)
   const [mobileMoveVideo, setMobileMoveVideo] = useState(null)
 
   const fetchFolders = useCallback(async () => {
@@ -55,23 +62,31 @@ export default function HomePage() {
     }
   }, [])
 
-  const fetchData = useCallback(async () => {
+  const requests=useRef(0)
+  const [total,setTotal]=useState(0)
+  const [page,setPage]=useState(1)
+  const fetchData = useCallback(async (next=1) => {
+    const request=++requests.current
+    setListError(false)
     setLoading(true)
     try {
       if (tab === 'videos') {
-        const params = {}
+        const params = {page:next}
         if (keyword.trim()) params.keyword = keyword.trim()
         if (selectedFolderId) params.folderId = selectedFolderId
         const res = await videoApi.list(params)
-        setVideos(res.data.videos || [])
+        if(request!==requests.current)return
+        setPage(next)
+        setTotal(res.data.total)
+        setVideos(prev=>next===1?res.data.videos:[...new Map([...prev,...res.data.videos].map(v=>[v.id,v])).values()])
       } else {
         const res = await roomApi.list()
-        setRooms(res.data.rooms || [])
+        if(request===requests.current)setRooms(res.data.rooms || [])
       }
     } catch (err) {
-      console.error(err)
+      if(request===requests.current)setListError(true)
     } finally {
-      setLoading(false)
+      if(request===requests.current)setLoading(false)
     }
   }, [tab, keyword, selectedFolderId])
 
@@ -80,8 +95,10 @@ export default function HomePage() {
   }, [fetchFolders])
 
   useEffect(() => {
-    fetchData()
-  }, [fetchData])
+    if(!keyword.trim()){fetchData();return}
+    const timer=setTimeout(fetchData,250)
+    return ()=>clearTimeout(timer)
+  }, [fetchData,keyword])
 
   const refreshLibrary = useCallback(() => { fetchData(); fetchFolders() }, [fetchData, fetchFolders])
 
@@ -107,14 +124,6 @@ export default function HomePage() {
     }, 2000)
     return () => clearInterval(interval)
   }, [uploadedVideoId, uploadStatus, fetchData])
-
-  // 搜索防抖
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      if (tab === 'videos') fetchData()
-    }, 300)
-    return () => clearTimeout(timer)
-  }, [keyword])
 
   const purgeTrash=async items=>{
     if(changing || !items.length)return
@@ -185,7 +194,7 @@ export default function HomePage() {
 
   const handleUpload = async (e) => {
     e.preventDefault()
-    if (!uploadFile || !uploadTitle) return
+    if (!uploadFile || !uploadTitle || uploadStatus==='uploading') return
 
     const allowedExts = [
       '.mp4', '.m4v', '.mkv', '.mov', '.qt', '.avi', '.webm',
@@ -198,14 +207,14 @@ export default function HomePage() {
       return alert('不支持的文件格式。支持 MP4/MKV/MOV/AVI/WEBM/FLV/WMV/MPG/3GP/RMVB/TS 等常见视频格式')
     }
 
-    const maxSize = 50 * 1024 * 1024 * 1024
-    if (uploadFile.size > maxSize) {
-      return alert('文件大小超过 50GB 限制')
-    }
+
 
     setUploadProgress(0)
     setUploadStatus('uploading')
     try {
+      const {data}=await api.get('/settings')
+      const limit=Number(data.settings.max_upload_size_mb)
+      if(uploadFile.size>limit*1024*1024)throw Error('文件超过 '+limit+' MiB 上传限制')
       const createRes = await videoApi.create({ title: uploadTitle, folderId: uploadFolderId })
       const videoId = createRes.data.id
       setUploadedVideoId(videoId)
@@ -239,7 +248,7 @@ export default function HomePage() {
         setUploadProgress(Math.round(((i + 1) / totalChunks) * 100))
       }
 
-      await videoApi.finalize(videoId)
+      await videoApi.finalize(videoId,{totalChunks,size:uploadFile.size})
       setUploadStatus('processing')
       setShowUpload(false)
       setUploadFile(null)
@@ -248,14 +257,14 @@ export default function HomePage() {
     } catch (err) {
       setUploadStatus('error')
       setUploadProgress(0)
-      alert(err.response?.data?.message || '上传失败')
+      alert(err.response?.data?.message || err.message || '上传失败')
     }
   }
 
   const handleMoveVideo = async (videoId, folderId) => {
     try {
       await videoApi.moveToFolder(videoId, folderId)
-      fetchData()
+      refreshLibrary()
     } catch (err) {
       alert(err.response?.data?.message || '移动失败')
     }
@@ -263,185 +272,179 @@ export default function HomePage() {
 
   const handleCreateRoom = async (e) => {
     e.preventDefault()
-    if (!selectedVideo || !roomName) return
+    if (!selectedVideo || creating) return
+    setCreating(true)
+    const isPrivate=privacy==='password'
 
     try {
       const res = await roomApi.create({
-        name: roomName,
-        videoId: selectedVideo,
+        name: roomName.trim()||selectedVideo.label,
+        videoId: selectedVideo.id,
+        resume,autoWait,
+        partner:privacy==='partner'?partner.trim():undefined,
         isPrivate,
         password: isPrivate ? roomPassword : undefined
       })
+      try{
+        if(privacy==='partner')localStorage.setItem(partnerKey,partner.trim())
+        else localStorage.removeItem(partnerKey)
+      }catch{}
       setShowCreateRoom(false)
       navigate(`/room/${res.data.id}`)
     } catch (err) {
-      alert(err.response?.data?.message || '创建房间失败')
-    }
+      setProblem(err.response?.data?.message || '创建房间失败')
+    }finally{setCreating(false)}
   }
 
   const handleJoinRoom = room => navigate(`/room/${room.id}`)
 
-  const handleVideoContextMenu = (e, video) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setContextMenu({ x: e.clientX, y: e.clientY, video })
+  const [search,setSearch]=useState(false)
+  const [spotlight,setSpotlight]=useState({})
+  const [detail,setDetail]=useState(null)
+  const [resume,setResume]=useState(false)
+  const [autoWait,setAutoWait]=useState(true)
+  const [privacy,setPrivacy]=useState('open')
+  const partnerKey='soul-partner:'+user?.id
+  const [partner,setPartner]=useState('')
+  const [creating,setCreating]=useState(false)
+  const [problem,setProblem]=useState('')
+  const jobs=useRef()
+  const {featured,invite}=spotlight
+  useEffect(()=>{
+    let active=true, timer
+    async function refresh(){
+      try{
+        if(!document.hidden){
+          const res=await api.get('/rooms/home')
+          if(active)setSpotlight(res.data)
+        }
+      }catch{}
+      finally{if(active)timer=setTimeout(refresh,12000)}
+    }
+    refresh()
+    return ()=>{active=false;clearTimeout(timer)}
+  },[videos,folders])
+  function openMovie(movie){
+    let saved=''
+    try{saved=localStorage.getItem(partnerKey)||''}catch{}
+    setPartner(saved)
+    setPrivacy(saved?'partner':'open')
+    setProblem('')
+    setSelectedVideo(movie)
+    setRoomName(movie.label.slice(0,80))
+    setRoomPassword('')
+    setResume(!!movie.position)
+    setAutoWait(true)
+    setDetail(null)
+    setShowCreateRoom(true)
   }
-
-  useEffect(() => {
-    if (!contextMenu) return
-    const close = () => setContextMenu(null)
-    window.addEventListener('click', close)
-    return () => window.removeEventListener('click', close)
-  }, [contextMenu])
-
-  return (
-    <div className="space-y-6">
-      {/* Tab 切换 + 操作按钮 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex bg-dark-800 rounded-lg p-1">
-            <button
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all ${
-                tab === 'videos' ? 'bg-dark-600 text-white' : 'text-gray-400 hover:text-white'
-              }`}
-              onClick={() => setTab('videos')}
-            >
-              视频库
-            </button>
-            <button
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all ${
-                tab === 'rooms' ? 'bg-dark-600 text-white' : 'text-gray-400 hover:text-white'
-              }`}
-              onClick={() => setTab('rooms')}
-            >
-              房间大厅
-            </button>
-          </div>
-          {tab === 'videos' && (
-            <input
-              type="text"
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              placeholder="搜索视频..."
-              className="px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-sm text-white placeholder-gray-500 focus:outline-none focus:border-accent w-full max-w-[120px] sm:max-w-[224px]"
-            />
-          )}
-        </div>
-
-        {tab === 'videos' ? (
-          <div className="flex items-center gap-2">
-            {isAdmin && (
-              <button
-                onClick={() => setShowScanImport(true)}
-                className="px-4 py-2 bg-dark-700 hover:bg-dark-600 text-white text-sm font-medium rounded-lg transition-colors"
-              >
-                ↓ 服务器导入
-              </button>
-            )}
-            <button
-              onClick={() => {
-                setUploadFolderId(selectedFolderId || 1)
-                setShowUpload(true)
-              }}
-              className="px-4 py-2 bg-accent hover:bg-accent-hover text-white text-sm font-medium rounded-lg transition-colors"
-            >
-              + 上传视频
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={() => setShowCreateRoom(true)}
-            className="px-4 py-2 bg-accent hover:bg-accent-hover text-white text-sm font-medium rounded-lg transition-colors"
-          >
-            + 创建房间
+  function upload(){
+    api.get('/settings').then(r=>setLimitMB(Number(r.data.settings.max_upload_size_mb))).catch(()=>{})
+    setUploadFolderId(selectedFolderId||1)
+    if(uploadStatus!=='uploading'){setUploadProgress(0);setUploadStatus('')}
+    setShowUpload(true)
+  }
+  async function saveTitle(e){
+    e.preventDefault()
+    const title=new FormData(e.currentTarget).get('title')
+    try{
+      await api.patch('/videos/'+detail.id+'/title',{title})
+      setDetail(null)
+      fetchData()
+    }catch{alert('保存片名失败，请稍后再试')}
+  }
+  const tools=<>
+    <button className="ss-round" aria-label="搜索影片" onClick={()=>{setSearch(!search);setKeyword('');setTab('videos')}}><Icon name={search?'close':'search'}/></button>
+    <Menu label="添加影片" trigger={<span className="ss-add"><Icon name="add"/><b>添加影片</b></span>}>
+      {isAdmin && <button onClick={()=>setShowScanImport(true)}>从服务器导入</button>}
+      <button onClick={upload}>上传视频</button>
+      <button onClick={()=>setShowCreateFolder(true)}>新建文件夹</button>
+    </Menu>
+    <i/>
+  </>
+  const actions=<>
+    <button onClick={()=>{setTab(tab==='rooms'?'videos':'rooms');setSearch(false);setKeyword('')}}>{tab==='rooms'?'返回片库':'公开房间'}</button>
+    {isAdmin && <button onClick={()=>{jobs.current.querySelector("details").open=true;jobs.current.showModal()}}>实时转码</button>}
+    <button onClick={()=>{fetchFolders();bin.current.showModal()}}>回收站{trash.length?' · '+trash.length:''}</button>
+  </>
+  const adding=uploadStatus==='uploading'
+  return <AppLayout tools={tools} actions={actions}>
+    {adding && <button className="ss-notice" onClick={()=>setShowUpload(true)}>正在上传 {uploadTitle} · {uploadProgress}%</button>}
+    {isAdmin && <dialog ref={jobs} className="ss-sheet">
+      <section>
+        <header><h2>播放与转码</h2><button aria-label="关闭" onClick={()=>jobs.current.close()}><Icon name="close"/></button></header>
+        <TranscodePanel onFinished={refreshLibrary}/>
+      </section>
+    </dialog>}
+    {tab==='rooms'?<section>
+      <div className="ss-row"><h2>公开房间</h2><button onClick={()=>setTab('videos')}>返回片库</button></div>
+      {rooms.map(room=><button className="ss-room" key={room.id} onClick={()=>handleJoinRoom(room)}>
+        <div><b>{room.name}</b><p>{room.video_title}</p></div>
+        <span>{room.owner_name} · {room.member_count} 人在线</span><Icon name="play"/>
+      </button>)}
+      {!loading && !rooms.length && <p className="ss-empty">暂无公开房间，选一部影片开房吧。</p>}
+    </section>:<>
+      {search?<div className="ss-search">
+        <Icon name="search"/><input autoFocus type="search" aria-label="搜索影片" placeholder="搜索片名" value={keyword}
+          onKeyDown={e=>{if(e.key==='Escape'){setSearch(false);setKeyword('')}}} onChange={e=>setKeyword(e.target.value)}/>
+        <button onClick={()=>{setSearch(false);setKeyword('')}}>取消</button>
+      </div>:featured?<section className="ss-hero">
+        <Cover key={featured.id} movie={featured} wide/>
+        <div className="ss-intro">
+          <div className="ss-kicker">{invite?<><span className="ss-avatar">{invite.host.slice(0,1)}</span>{invite.host} 正在房间等你</>:featured.position?'上次看到 '+duration(featured.position):'最近入库'}</div>
+          <h1 title={featured.title}>{featured.label}</h1>
+          <p>{metadata(featured)}</p>
+          <button className="ss-primary" onClick={()=>invite?handleJoinRoom({id:invite.roomId}):openMovie(featured)}>
+            <Icon name="play"/>{invite?'进入房间':featured.position?'继续观看':'一起看'}
           </button>
-        )}
+        </div>
+      </section>:!loading && !total && !selectedFolderId?<section className="ss-hero">
+        <Cover wide/><div className="ss-intro"><h1>选一部电影，一起看</h1>
+          <button className="ss-primary" onClick={isAdmin?()=>setShowScanImport(true):upload}><Icon name="add"/>添加第一部影片</button>
+        </div>
+      </section>:null}
+      <div className="ss-row">
+        <h2>我的片库 <small>{total} 部</small></h2>
+        <div className="ss-filters">
+          <button aria-pressed={!selectedFolderId} onClick={()=>setSelectedFolderId(null)}>全部</button>
+          {folders.map(f=><button key={f.id} aria-pressed={selectedFolderId===f.id} onClick={()=>setSelectedFolderId(f.id)}>{f.name}</button>)}
+        </div>
+        {canDeleteFolder(currentFolder) && <button disabled={changing} className="ss-danger" onClick={()=>changeFolder(currentFolder)}>删除文件夹</button>}
       </div>
-
-      {tab === 'videos' && isAdmin && <TranscodePanel onFinished={refreshLibrary} />}
-
-      {tab === 'videos' && isMobile && (
-        <div className="flex items-center gap-2">
-          <select
-            value={selectedFolderId || ''}
-            onChange={(e) => {
-              const v = e.target.value
-              setSelectedFolderId(v === '' ? null : parseInt(v))
-            }}
-            className="flex-1 px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-sm text-white"
-          >
-            <option value="">全部文件夹</option>
-            {folders.map(folder => (
-              <option key={folder.id} value={folder.id}>{folder.name} ({folder.video_count || 0})</option>
-            ))}
-          </select>
-          <button
-            onClick={() => setShowCreateFolder(true)}
-            className="px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-sm text-accent"
-          >
-            + 新建
+      {listError?<button className="ss-empty" onClick={()=>fetchData()}>片库加载失败，点击重试</button>:!videos.length?<p className="ss-empty">{loading?'正在加载…':keyword?'未找到符合条件的影片':selectedFolderId?'文件夹中还没有影片':'暂无影片'}</p>:null}
+      <div className="ss-grid">
+        {videos.map(v=><article key={v.id} className="ss-card">
+          <button className="ss-tile" title={v.title} onClick={()=>openMovie(v)}>
+            <div className="ss-frame">
+              <Cover movie={v}/>
+              {quality(v) && <b>{quality(v)}</b>}
+              {!!v.duration && <time>{duration(v.duration)}</time>}
+              {!!v.position && <i style={{width:Math.min(100,v.position/v.duration*100)+'%'}}/>}
+              <span><Icon name="play"/></span>
+            </div>
+            <strong>{v.label}</strong>
           </button>
-        </div>
-      )}
-
-      {tab === 'videos' && (
-        <div className="flex gap-4">
-          {/* 文件夹侧边栏 */}
-          <div className="w-48 shrink-0 bg-dark-800 rounded-xl border border-dark-700 p-3 hidden md:block">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-sm font-medium">文件夹</span>
-              <button
-                onClick={() => setShowCreateFolder(true)}
-                className="text-xs text-accent hover:text-accent-hover"
-              >
-                + 新建
-              </button>
-            </div>
-            <div className="space-y-0.5">
-              <button
-                onClick={() => setSelectedFolderId(null)}
-                className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-colors ${
-                  selectedFolderId === null ? 'bg-dark-600 text-white' : 'text-gray-400 hover:bg-dark-700 hover:text-white'
-                }`}
-              >
-                全部 ({folders.reduce((sum, f) => sum + (f.video_count || 0), 0)})
-              </button>
-              {folders.map(folder => (
-                <button
-                  key={folder.id}
-                  onClick={() => setSelectedFolderId(folder.id)}
-                  className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-colors ${
-                    selectedFolderId === folder.id ? 'bg-dark-600 text-white' : 'text-gray-400 hover:bg-dark-700 hover:text-white'
-                  }`}
-                >
-                  {folder.name} ({folder.video_count || 0})
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* 视频列表 */}
-          <div className="flex-1 min-w-0">
-            {/* 面包屑导航 */}
-            <div className="flex items-center gap-2 mb-4 text-sm">
-              <button
-                onClick={() => setSelectedFolderId(null)}
-                className={`${selectedFolderId === null ? 'text-white font-medium' : 'text-gray-400 hover:text-white'}`}
-              >
-                全部
-              </button>
-              {selectedFolderId && (
-                <>
-                  <span className="text-gray-600">/</span>
-                  <span className="text-white font-medium truncate">{currentFolder?.name}</span>
-                  {canDeleteFolder(currentFolder) && <button disabled={changing}
-                    className="shrink-0 text-red-400 hover:text-red-300 text-xs py-2"
-                    onClick={()=>changeFolder(currentFolder)}>删除当前文件夹</button>}
-                </>
-              )}
-              <button className="ml-auto shrink-0 text-gray-300 hover:text-white rounded-lg bg-dark-800 px-3 py-2"
-                onClick={()=>{fetchFolders();bin.current.showModal()}}>回收站{trash.length?' ('+trash.length+')':''}</button>
-            </div>
+          <button className="ss-more" aria-label={'管理 '+v.label} onClick={()=>setDetail(v)}><Icon name="more"/></button>
+          <p>{[v.year,v.folder_name].filter(Boolean).join(' · ')}</p>
+        </article>)}
+      </div>
+      {videos.length<total && <button className="ss-next" disabled={loading} onClick={()=>fetchData(page+1)}>{loading?'加载中…':'加载更多'}</button>}
+    </>}
+    {detail && <Sheet title="影片详情" close={()=>setDetail(null)}>
+      <h3>{detail.label}</h3><p>{metadata(detail)}</p>
+      <p className="ss-filename">{detail.filename||detail.title}</p>
+      <p>字幕　{detail.subtitles?.join('、')||'暂无文本字幕'}</p>
+      {(isAdmin || user?.id===detail.owner_id) && <form className="ss-edit" onSubmit={saveTitle}>
+        <input aria-label="显示片名" defaultValue={detail.display_title||''} placeholder="自定义片名，留空自动识别" name="title" maxLength={150}/>
+        <button>保存</button>
+      </form>}
+      <div className="ss-actions">
+        {user?.id===detail.owner_id && <button onClick={()=>{setMobileMoveVideo(detail);setDetail(null)}}>移动到…</button>}
+        {isAdmin && <button onClick={()=>{setSubtitleTarget(detail);setDetail(null);setShowScanImport(true)}}>导入字幕</button>}
+        {(isAdmin || user?.id===detail.owner_id) && <button className="ss-danger" disabled={changing} onClick={()=>{changeVideo(detail);setDetail(null)}}>移入回收站</button>}
+      </div>
+      <button className="ss-primary" onClick={()=>openMovie(detail)}><Icon name="play"/>一起看</button>
+    </Sheet>}
             <dialog ref={bin} aria-label="回收站" className="w-11/12 max-w-md rounded-xl bg-dark-800 text-white p-5 backdrop:bg-black/70">
               <div className="flex items-center justify-between mb-3">
                 <h2 className="text-lg font-bold">回收站</h2>
@@ -459,192 +462,6 @@ export default function HomePage() {
               {trash.length>0 && <button disabled={changing||folderLoading} onClick={()=>purgeTrash(trash)}
                 className="mt-3 w-full rounded-lg bg-red-500/10 text-red-400 text-sm py-3 disabled:opacity-50">清空回收站</button>}
             </dialog>
-
-            {/* 文件夹视图 */}
-            {selectedFolderId === null && (
-              <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4 mb-6">
-                {folders.map((folder) => (
-                  <div
-                    key={folder.id}
-                    onClick={() => setSelectedFolderId(folder.id)}
-                    className="bg-dark-800 rounded-xl p-4 border border-dark-700 hover:border-dark-500 transition-colors cursor-pointer group"
-                  >
-                    <div className="aspect-square bg-dark-700/50 rounded-lg flex items-center justify-center mb-3 group-hover:bg-dark-700 transition-colors">
-                      <svg className="w-14 h-14 text-yellow-500" fill="currentColor" viewBox="0 0 24 24">
-                        <path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z" />
-                      </svg>
-                    </div>
-                    <h3 className="text-sm font-medium truncate">{folder.name}</h3>
-                    <div className="flex items-center justify-between text-xs text-gray-400 min-h-9">
-                      <span>{folder.video_count || 0} 个视频</span>
-                      {canDeleteFolder(folder) &&
-                        <button aria-label={'删除文件夹 '+folder.name} disabled={changing}
-                          onClick={e=>{e.stopPropagation();changeFolder(folder)}}
-                          className="text-red-400 hover:text-red-300 px-2 py-2">删除</button>}
-                    </div>
-                  </div>
-                ))}
-                <div
-                  onClick={() => setShowCreateFolder(true)}
-                  className="bg-dark-800 rounded-xl p-4 border border-dark-700 hover:border-dark-500 transition-colors cursor-pointer group border-dashed"
-                >
-                  <div className="aspect-square bg-dark-700/50 rounded-lg flex items-center justify-center mb-3 group-hover:bg-dark-700 transition-colors">
-                    <svg className="w-12 h-12 text-gray-500" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-                    </svg>
-                  </div>
-                  <h3 className="text-sm font-medium text-gray-400">新建文件夹</h3>
-                </div>
-              </div>
-            )}
-
-            {/* 视频网格 */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-              {videos.map((video) => (
-                <div
-                  key={video.id}
-                  className="bg-dark-800 rounded-xl overflow-hidden border border-dark-700 hover:border-dark-500 transition-colors cursor-pointer group relative"
-                  onClick={() => {
-                    setSelectedVideo(video.id)
-                    setRoomName(`${video.title} 的观影房间`)
-                    setShowCreateRoom(true)
-                  }}
-                  onContextMenu={(e) => handleVideoContextMenu(e, video)}
-                >
-                  {isMobile && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setMobileMoveVideo(video)
-                      }}
-                      className="absolute top-2 right-2 z-20 w-7 h-7 bg-black/50 rounded-full flex items-center justify-center text-white opacity-0 group-hover:opacity-100 active:opacity-100 transition-opacity"
-                    >
-                      <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-                        <path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z" />
-                      </svg>
-                    </button>
-                  )}
-                  <div className="aspect-video bg-dark-700 relative overflow-hidden">
-                    {video.poster_url ? (
-                      <img src={withBase(video.poster_url.replace(/^.*?\/streams\//,'streams/'))} alt="" className="w-full h-full object-cover" />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-gray-500">
-                        <svg className="w-10 h-10" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                        </svg>
-                      </div>
-                    )}
-                    <div className="absolute inset-0 bg-black/0 group-hover:bg-black/30 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
-                      <div className="w-10 h-10 bg-accent rounded-full flex items-center justify-center">
-                        <svg className="w-5 h-5 text-white ml-0.5" fill="currentColor" viewBox="0 0 24 24">
-                          <path d="M8 5v14l11-7z" />
-                        </svg>
-                      </div>
-                    </div>
-                    {video.status !== 'processing' && !!video.duration && (
-                      <span className="absolute bottom-2 right-2 bg-black/70 text-white text-xs px-1.5 py-0.5 rounded">
-                        {formatDuration(video.duration)}
-                      </span>
-                    )}
-                  </div>
-                  <div className="p-3">
-                    <h3 className="text-sm font-medium truncate">{video.title}</h3>
-                    <div className="flex items-center justify-between gap-1 text-xs mt-1">
-                      <span className="text-gray-400 truncate">{video.folder_name || '默认'} · {video.owner_name}</span>
-                      {(isAdmin || user?.id===video.owner_id) && <button aria-label={'删除视频 '+video.title} disabled={changing}
-                        className="shrink-0 text-red-400 hover:text-red-300 py-2 px-1"
-                        onClick={e=>{e.stopPropagation();changeVideo(video)}}>删除视频</button>}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {loading && (
-              <div className="text-center py-12 text-gray-500">加载中...</div>
-            )}
-
-            {!loading && videos.length === 0 && selectedFolderId !== null && (
-              <div className="text-center py-12">
-                <p className="text-gray-500 mb-4">该文件夹暂无视频</p>
-                <button
-                  onClick={() => {
-                    setUploadFolderId(selectedFolderId || 1)
-                    setShowUpload(true)
-                  }}
-                  className="px-4 py-2 bg-accent hover:bg-accent-hover text-white rounded-lg"
-                >
-                  上传视频
-                </button>
-              </div>
-            )}
-
-            {!loading && selectedFolderId === null && folders.length === 0 && (
-              <div className="text-center py-12 text-gray-500">暂无文件夹</div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 房间列表 */}
-      {tab === 'rooms' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {rooms.map((room) => (
-            <div
-              key={room.id}
-              className="bg-dark-800 rounded-xl p-4 border border-dark-700 hover:border-dark-500 transition-colors cursor-pointer"
-              onClick={() => handleJoinRoom(room)}
-            >
-              <div className="flex items-start justify-between mb-3">
-                <div>
-                  <h3 className="font-medium">{room.name}</h3>
-                  <p className="text-sm text-gray-400 mt-0.5">{room.video_title}</p>
-                </div>
-                {room.is_private && (
-                  <span className="text-xs bg-dark-700 text-gray-400 px-2 py-1 rounded">私密</span>
-                )}
-              </div>
-              <div className="flex items-center justify-between text-xs text-gray-500">
-                <span>房主: {room.owner_name}</span>
-                <span className="flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 bg-green-500 rounded-full"></span>
-                  {room.member_count} 人在线
-                </span>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {!loading && tab === 'rooms' && rooms.length === 0 && (
-        <div className="text-center py-12 text-gray-500">暂无公开房间</div>
-      )}
-
-      {/* 右键菜单 */}
-      {contextMenu && (
-        <div
-          className="fixed z-50 bg-dark-800 border border-dark-700 rounded-lg shadow-lg py-1 min-w-[140px]"
-          style={{ top: contextMenu.y, left: contextMenu.x }}
-        >
-          <div className="px-3 py-2 text-xs text-gray-500 border-b border-dark-700 truncate max-w-[200px]">
-            {contextMenu.video.title}
-          </div>
-          {folders.map(folder => (
-            <button
-              key={folder.id}
-              onClick={() => {
-                handleMoveVideo(contextMenu.video.id, folder.id)
-                setContextMenu(null)
-              }}
-              className="w-full text-left px-3 py-2 text-sm text-gray-300 hover:bg-dark-700"
-            >
-              移动到: {folder.name}
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* 移动端移动视频弹窗 */}
       {mobileMoveVideo && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
@@ -707,7 +524,7 @@ export default function HomePage() {
                   取消
                 </button>
                 <button
-                  type="submit"
+                  type="submit" disabled={adding}
                   className="flex-1 py-2.5 bg-accent hover:bg-accent-hover text-white rounded-lg"
                 >
                   创建
@@ -728,7 +545,7 @@ export default function HomePage() {
                 <label className="block text-sm text-gray-400 mb-1.5">视频标题</label>
                 <input
                   type="text"
-                  value={uploadTitle}
+                  disabled={adding} value={uploadTitle}
                   onChange={(e) => setUploadTitle(e.target.value)}
                   className="w-full px-4 py-2.5 bg-dark-700 border border-dark-600 rounded-lg text-white focus:outline-none focus:border-accent"
                   required
@@ -737,7 +554,7 @@ export default function HomePage() {
               <div>
                 <label className="block text-sm text-gray-400 mb-1.5">选择文件夹</label>
                 <select
-                  value={uploadFolderId}
+                  disabled={adding} value={uploadFolderId}
                   onChange={(e) => setUploadFolderId(parseInt(e.target.value))}
                   className="w-full px-4 py-2.5 bg-dark-700 border border-dark-600 rounded-lg text-white"
                 >
@@ -748,7 +565,7 @@ export default function HomePage() {
               </div>
               <div>
                 <label className="block text-sm text-gray-400 mb-1.5">选择文件</label>
-                <input
+                <input disabled={adding}
                   type="file"
                   accept="video/*"
                   onChange={(e) => {
@@ -782,7 +599,7 @@ export default function HomePage() {
                   ✗ 影片解析失败
                 </div>
               )}
-              <p className="text-xs text-gray-500">支持 MP4/MKV/MOV/AVI/WEBM/FLV/WMV/MPG/3GP/RMVB/TS 等常见格式，最大 50GB</p>
+              <p className="text-xs text-gray-500">支持 MP4/MKV/MOV/AVI/WEBM/FLV/WMV/MPG/3GP/RMVB/TS 等常见格式{limitMB>0 && `，最大 ${limitMB%1024?limitMB+" MiB":limitMB/1024+" GiB"}`}</p>
 
               <div className="flex gap-3">
                 <button
@@ -793,10 +610,10 @@ export default function HomePage() {
                   取消
                 </button>
                 <button
-                  type="submit"
+                  type="submit" disabled={adding}
                   className="flex-1 py-2.5 bg-accent hover:bg-accent-hover text-white rounded-lg transition-colors"
                 >
-                  开始上传
+                  {adding?'正在上传…':'开始上传'}
                 </button>
               </div>
             </form>
@@ -804,84 +621,38 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* 创建房间弹窗 */}
-      {showCreateRoom && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="bg-dark-800 rounded-2xl p-6 w-full max-w-md border border-dark-700">
-            <h2 className="text-lg font-bold mb-4">创建观影房间</h2>
-            <form onSubmit={handleCreateRoom} className="space-y-4">
-              <div>
-                <label className="block text-sm text-gray-400 mb-1.5">房间名称</label>
-                <input
-                  type="text"
-                  value={roomName}
-                  onChange={(e) => setRoomName(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-dark-700 border border-dark-600 rounded-lg text-white focus:outline-none focus:border-accent"
-                  required
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id="private"
-                  checked={isPrivate}
-                  onChange={(e) => setIsPrivate(e.target.checked)}
-                  className="w-4 h-4 accent-accent"
-                />
-                <label htmlFor="private" className="text-sm text-gray-400">私密房间</label>
-              </div>
-              {isPrivate && (
-                <div>
-                  <label className="block text-sm text-gray-400 mb-1.5">房间密码</label>
-                  <input
-                    type="password"
-                    value={roomPassword}
-                    onChange={(e) => setRoomPassword(e.target.value)}
-                    className="w-full px-4 py-2.5 bg-dark-700 border border-dark-600 rounded-lg text-white focus:outline-none focus:border-accent"
-                    required={isPrivate}
-                  />
-                </div>
-              )}
-              <div className="flex gap-3">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateRoom(false)}
-                  className="flex-1 py-2.5 bg-dark-700 hover:bg-dark-600 text-white rounded-lg transition-colors"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 py-2.5 bg-accent hover:bg-accent-hover text-white rounded-lg transition-colors"
-                >
-                  创建房间
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
+      {showCreateRoom && <Sheet title="一起看" close={()=>setShowCreateRoom(false)}>
+        <div className="ss-movie"><div className="ss-frame"><Cover movie={selectedVideo}/></div>
+          <div><h3>{selectedVideo.label}</h3><p>{metadata(selectedVideo)}</p></div></div>
+        <form onSubmit={handleCreateRoom} className="ss-form">
+          {!!selectedVideo.position && <label><input type="checkbox" checked={resume} onChange={e=>setResume(e.target.checked)}/>从 {duration(selectedVideo.position)} 继续</label>}
+          <label>谁能加入
+            <select value={privacy} onChange={e=>setPrivacy(e.target.value)}>
+              <option value="open">公开房间</option><option value="partner">只限我们两人</option><option value="password">凭密码加入</option>
+            </select>
+          </label>
+          {privacy==='partner' && <input aria-label="对方用户名" required value={partner} onChange={e=>setPartner(e.target.value)} placeholder="对方用户名，本机记住选择"/>}
+          {privacy==='password' && <input aria-label="房间密码" required type="password" value={roomPassword} onChange={e=>setRoomPassword(e.target.value)} placeholder="设置房间密码"/>}
+          <details><summary>房间设置</summary>
+            <input aria-label="房间名称" required maxLength={80} value={roomName} onChange={e=>setRoomName(e.target.value)} placeholder="房间名称"/>
+            <label><input type="checkbox" checked={autoWait} onChange={e=>setAutoWait(e.target.checked)}/>对方缓冲时自动等待</label>
+          </details>
+          {problem && <p role="alert" className="ss-danger">{problem}</p>}
+          <button className="ss-primary" disabled={creating}><Icon name="play"/>{creating?'正在创建…':'创建房间'}</button>
+        </form>
+      </Sheet>}
       {/* 服务器扫描导入弹窗 */}
       {showScanImport && (
         <ScanImportModal
-          folders={folders}
-          onClose={() => setShowScanImport(false)}
+          folders={folders} subtitleTarget={subtitleTarget}
+          onClose={() => {setSubtitleTarget(null);setShowScanImport(false)}}
           onSuccess={() => {
+            setSubtitleTarget(null)
             setShowScanImport(false)
             fetchData()
             fetchFolders()
           }}
         />
       )}
-    </div>
-  )
-}
-
-function formatDuration(seconds) {
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = Math.floor(seconds % 60)
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  return `${m}:${String(s).padStart(2, '0')}`
+  </AppLayout>
 }

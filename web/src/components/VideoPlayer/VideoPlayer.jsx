@@ -1,21 +1,20 @@
+import usePlaybackSource from './usePlaybackSource'
+import {Icon} from '../Cinema'
+import {useBuffering} from './useBuffering'
+import {ahead} from './recovery.mjs'
 import useFraming from './useFraming'
 import {useLocation,useNavigate} from 'react-router-dom'
 import PgsLayer from './PgsLayer'
 import {Subtitles,PgsOptions,SubtitleOptions,useSubtitleStyle} from './Subtitles'
-import {monitor,lookAhead} from './adaptive.mjs'
 import { useEffect, useRef, useState, useCallback } from 'react'
-import {openOriginal} from './original'
-import api from '../../utils/api'
 import {withBase} from '../../utils/path'
-import Hls from 'hls.js'
 import { useAuthStore } from '../../stores/authStore'
 
 const android = /Android/i.test(navigator.userAgent)
 const fullscreenElement=()=>document.fullscreenElement || document.webkitFullscreenElement
-const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
 const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
 
-export default function VideoPlayer({ connected, src, roomState, isHost, onPlayerAction }) {
+export default function VideoPlayer({ connected, src, roomState, isHost, onPlayerAction, report, peer, peerOnline, toggleWait, toggleSeek }) {
   const videoRef = useRef(null)
   const containerRef = useRef(null)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -34,7 +33,6 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
   })
   const [blocked, setBlocked] = useState(false)
   const controlsTimer = useRef(null)
-  const hlsRef = useRef(null)
   const touchStartRef = useRef({ x: 0, y: 0, time: 0 })
   const [toast, setToast] = useState(null)
   const [promotion,setPromotion]=useState(false)
@@ -93,7 +91,14 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
   const [choice, setChoice] = useState(() => localStorage.getItem(prefKey) || 'auto')
   const subtitleDir = src.replace(/master\.m3u8$/, 'subtitles/')
   useEffect(() => setChoice(localStorage.getItem(prefKey) || 'auto'), [prefKey])
-  const [sourceInfo,setSourceInfo]=useState(null)
+  const latest=useRef()
+  latest.current=roomState.lastSync
+  const {sourceInfo,original,selectSource,tier,sourceError,transfer,dismissError,retry,delivery}=
+    usePlaybackSource(videoRef,roomState.roomId,src,connected,latest)
+  useEffect(()=>{
+    setBuffered(0)
+    setBlocked(false)
+  },[src,original,connected,retry])
   const captions=[...(sourceInfo?.pgs||[]),...textTracks]
   const selected = choice === 'off' ? null : captions.find(c => c.file === choice)
     || captions.find(c=>c.preferred && ['chi','zho','zh'].includes(c.lang))
@@ -115,79 +120,55 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
     return () => { active = false; clearInterval(timer) }
   }, [subtitleDir])
 
-  const [original,setOriginal]=useState(false)
-  const [sourceError,setSourceError]=useState('')
-  const [tier,setTier]=useState('')
-  const [retry,setRetry]=useState(0)
-  const latest=useRef()
-  latest.current=roomState.lastSync
-  // 初始化播放器
-  useEffect(() => {
-    if (!src || !videoRef.current) return
-
-    const video = videoRef.current
-    let hls = null
-    setBlocked(false)
-    setBuffered(0)
-    if(original){
-      if(!connected)return
-      return openOriginal(video,roomState.roomId,()=>{
-        const sync=latest.current
-        return sync ? sync.currentTime+(sync.status==='playing'?(performance.now()-sync.received)/1000:0) : 0
-      },()=>{
-        setOriginal(false)
-        setSourceError('原片不可用或设备不支持解码，已切回实时版')
-      },setSourceInfo)
-    }
-    if(!connected)return
-    let active=true
-    const controller=new AbortController()
-    const failed=()=>{if(active)setSourceError('实时播放失败，请重试或切换原片')}
-    async function loadLive(){
-      setTier('')
-      const route='original/'+roomState.roomId
-      const {data}=await api.post('/'+route,{live:true},{signal:controller.signal})
-      if(!active)return
-      setSourceInfo(data)
-      const url=withBase('api/'+route+'/auto.m3u8')
-      if ((!isIOS || !video.canPlayType('application/vnd.apple.mpegurl')) && Hls.isSupported()){
-        hls=new Hls({
-          xhrSetup:lookAhead(video,controller.signal),startLevel:1,maxBufferLength:16,maxMaxBufferLength:20,backBufferLength:12,
-          startPosition:latest.current?.currentTime||0,enableWorker:true,
-          fragLoadingTimeOut:25000
-        })
-        monitor(hls,video,Hls.Events,setTier)
-        hls.on(Hls.Events.ERROR,(_,event)=>{if(event.fatal)failed()})
-        hlsRef.current=hls
-        hls.loadSource(url)
-        hls.attachMedia(video)
-      }else{
-        video.addEventListener('error',failed)
-        video.src=url
-      }
-    }
-    loadLive().catch(failed)
-    return ()=>{
-      active=false
-      controller.abort()
-      video.removeEventListener('error',failed)
-      hls?.destroy()
-      hlsRef.current=null
-      video.removeAttribute('src')
-      video.load()
-    }
-  }, [src,original,connected,roomState.roomId,retry])
-
   // 仅显式操作发送指令，避免异步 seeked/play 事件回传引起反复跳转。
   const sync = roomState.lastSync
-  const align = useCallback(() => {
+  const peerReady=peer?.revision===sync?.revision && peer?.ready
+  const stalled=useBuffering(videoRef,connected,sync,report,blocked,delivery,original,userId)
+  const waitReason=peerReady?'对方已就绪，正在同步本机播放进度':
+    sync?.waitingFor===userId?'正在缓冲，对方已同步暂停':'正在等待对方缓冲'
+  const [metrics,setMetrics]=useState(null)
+  useEffect(()=>{
+    if(!settings)return
+    function inspect(){
+      const v=videoRef.current
+      if(!v)return
+      const q=v.getVideoPlaybackQuality?.()
+      setMetrics({width:v.videoWidth,height:v.videoHeight,buffer:ahead(v).toFixed(1),
+        dropped:q?.droppedVideoFrames,total:q?.totalVideoFrames,rate:v.playbackRate,...(!original?transfer.current:null)})
+    }
+    inspect()
+    const timer=setInterval(inspect,1000)
+    return ()=>clearInterval(timer)
+  },[settings,original])
+  const pauseRequested=useRef(false)
+  const lastWake=useRef(-Infinity)
+  const playLocal=useCallback(video=>{
+    video.play().catch(err=>{
+      if(err.name==='NotAllowedError' && latest.current?.status==='playing')setBlocked(true)
+    })
+  },[])
+  // Some mobile browsers pause an otherwise healthy decoder without a room
+  // command. Restart locally at the same frame before the next clock update.
+  // Never undo an explicit pause or keep fighting an OS playback restriction.
+  function handlePause(event){
+    setIsPlaying(false)
+    setShowControls(true)
+    const video=event.currentTarget
+    if(!connected || latest.current?.status!=='playing' || pauseRequested.current ||
+       blocked || !video.paused || video.ended || video.error || video.seeking ||
+       video.readyState<3 || document.hidden)return
+    const now=performance.now()
+    if(now-lastWake.current<3000){setBlocked(true);return}
+    lastWake.current=now
+    playLocal(video)
+  }
+  const align = useCallback((newSource=false) => {
     const video = videoRef.current
     if (!video || !sync) return
     if (!connected) {
       video.pause()
       return
     }
-    if (!video.readyState) return
     const playing = sync.status === 'playing'
     const elapsed = (performance.now() - sync.received) / 1000 + sync.delay
     const target = Math.min(video.duration || Infinity, sync.currentTime + (playing ? elapsed : 0))
@@ -196,35 +177,51 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
     video.playbackRate = 1
     if (!playing) {
       video.pause()
-      setBlocked(false)
+      if(sync.waitingFor==null)setBlocked(false)
     }
-    if (sync.action === 'force-sync' && drift <= 1.5) {
-      if (drift > 0.25) video.playbackRate = delta > 0 ? 1.05 : 0.95
-    } else if (drift > 0.08) {
+    if(!video.readyState || video.error)return
+    // Do not cancel an in-flight media request every time the room clock ticks.
+    // Match the server's maximum wait window. A solo viewer has no second
+    // player to wait for and should keep following the room clock.
+    // The preceding element may have been stalled. A freshly loaded source
+    // needs its own initial seek and play, even between periodic clock ticks.
+    const periodic = !newSource && sync.action === 'force-sync'
+    if(playing && periodic && sync.autoWait && peerOnline &&
+       (stalled.current || video.seeking) && drift<=8)return
+    if (periodic && drift <= 1.5) {
+      if (drift > 0.15) video.playbackRate = delta > 0 ? 1.05 : 0.95
+    } else if (drift > 0.08 && !(sync.action==='resume' && drift<.35)) {
       video.currentTime = target
     }
-    if (playing && video.paused && target < video.duration) {
-      video.play().catch(err => {
-        if (err.name !== 'AbortError') setBlocked(true)
-      })
+    if (playing && !blocked && video.paused && target < video.duration) {
+      playLocal(video)
     }
-  }, [sync, connected])
+  }, [sync, connected, blocked, playLocal, peerOnline])
 
   useEffect(() => {
     align()
-    const resume = () => { if (!document.hidden) align() }
-    document.addEventListener('visibilitychange', resume)
-    return () => document.removeEventListener('visibilitychange', resume)
   }, [align])
+
+  function allowPlayback(){
+    const video=videoRef.current
+    if(!video || !connected)return
+    video.play().then(()=>{
+      if(latest.current?.status!=='playing')video.pause()
+      setBlocked(false)
+    }).catch(()=>setBlocked(true))
+  }
 
   function togglePlayback() {
     const video = videoRef.current
     if (!connected || !video.readyState) return
+    if(sync?.waitingFor)return
+    if(blocked)return allowPlayback()
     if (video.paused) {
       if (video.ended) video.currentTime = 0
-      video.play().catch(err => { if (err.name !== 'AbortError') setBlocked(true) })
+      video.play().catch(err => { if (err.name === 'NotAllowedError') setBlocked(true) })
       onPlayerAction('play', video.currentTime)
     } else {
+      pauseRequested.current=true
       video.pause()
       onPlayerAction('pause', video.currentTime)
     }
@@ -234,6 +231,9 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
     const video = videoRef.current
     if (!canSeek || !video.readyState || !Number.isFinite(video.duration)) return
     video.currentTime = Math.max(0, Math.min(video.duration, time))
+    // The native range may emit a trailing change on pointer release. Keep
+    // the controlled value on the selected frame until timeupdate catches up.
+    setCurrentTime(video.currentTime)
     onPlayerAction('seek', video.currentTime)
   }
 
@@ -242,9 +242,7 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
     if (!video) return
     setCurrentTime(video.currentTime)
     setDuration(video.duration || 0)
-    if (video.buffered.length > 0) {
-      setBuffered(video.buffered.end(video.buffered.length - 1))
-    }
+    setBuffered(video.currentTime+ahead(video))
   }, [])
 
   // 控制条显隐
@@ -371,7 +369,7 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
   const subtitleMenu=captions.length > 0 && (
               <select aria-label="字幕" value={selected?.file || 'off'}
                 className="w-full bg-black/70 text-white text-xs rounded px-1 py-2"
-                onFocus={() => clearTimeout(controlsTimer.current)}
+                onFocus={() => clearTimeout(controlsTimer.current)} onBlur={showControlsTemp}
                 onChange={e => {
                   const value = e.target.value
                   setChoice(value)
@@ -401,11 +399,11 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
         webkit-playsinline="true"
         x5-playsinline="true"
         crossOrigin="anonymous"
-        onPlay={() => { setIsPlaying(true); setBlocked(false) }}
-        onPause={() => { setIsPlaying(false); setShowControls(true) }}
+        onPlay={() => { pauseRequested.current=false; setIsPlaying(true); setBlocked(false) }}
+        onPause={handlePause}
         onEnded={e => { if (isHost) onPlayerAction('pause', e.currentTarget.currentTime) }}
         onTimeUpdate={handleTimeUpdate}
-        onLoadedMetadata={() => { handleTimeUpdate(); align() }}
+        onLoadedMetadata={() => { handleTimeUpdate(); align(true) }}
         onClick={showControlsTemp}
       />
       {selected?.pgs ? <PgsLayer videoRef={videoRef} scale={subtitleStyle.scale} offset={subtitleStyle.offset}
@@ -414,30 +412,30 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
         : <Subtitles videoRef={videoRef} url={selected?subtitleDir+selected.file:null}
           style={subtitleStyle} controls={showControls || settings || preview!==null}/>}
 
-      {showControls && <div className="absolute top-3 left-3 z-30 flex items-center gap-1 rounded-lg bg-black/75 p-1 text-xs">
-        <button className={'px-2 py-1 rounded disabled:opacity-50 '+(!original?'bg-accent':'')}
-          onClick={()=>{setSourceError('');if(!original)setRetry(n=>n+1);setOriginal(false)}}>{sourceInfo?.width>=1920?'1080P':'实时版'} · 自动{!original && tier?' ('+tier+')':''}</button>
-        <button className={'px-2 py-1 rounded '+(original?'bg-accent':'')}
-          onClick={()=>{setSourceError('');if(original)setRetry(n=>n+1);setOriginal(true)}}>
-          原片{original && sourceInfo?' · '+sourceInfo.width+'×'+sourceInfo.height:''}</button>
-      </div>}
-      {sourceError && <button className="absolute z-30 top-1/3 left-[10%] w-4/5 rounded-lg p-2 bg-black/80 text-sm"
-        onClick={()=>{setSourceError('');if(!original && sourceError.startsWith('实时'))setRetry(n=>n+1)}}>{sourceError} · {sourceError.startsWith('实时')?'重试':'关闭'}</button>}
-      {blocked && connected && (
-        <button onClick={align} className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 rounded-full bg-accent text-white px-5 py-3">
-          点击同步播放
-        </button>
-      )}
-      {!isHost && showControls && (
-        <div className="absolute top-3 right-3 z-20 bg-black/60 text-yellow-400 text-xs px-2 py-1 rounded-full backdrop-blur">
-          {canSeek?'可调进度':'同步中'}
+      {connected && !settings && (sourceError || sync?.waitingFor || blocked) && (
+        <div className="absolute z-30 top-1/3 left-1/2 -translate-x-1/2 rounded-xl bg-black/85 p-3 text-center text-sm w-max max-w-full">
+          {sourceError && <button className="px-2 py-1"
+            onClick={()=>sourceError.startsWith('实时')?selectSource(false):dismissError()}>
+            {sourceError} · {sourceError.startsWith('实时')?'重试':'关闭'}
+          </button>}
+          {blocked && <button onClick={allowPlayback} className="block mx-auto rounded-full bg-accent text-white px-5 py-2">
+            点击同步播放
+          </button>}
+          {sync?.waitingFor && <>
+            {!blocked && !sourceError && <p>{waitReason}</p>}
+            <div className="flex justify-center gap-3 mt-2">
+              <button className="text-gray-300" onClick={()=>onPlayerAction('pause',sync.currentTime)}>保持暂停</button>
+              {isHost && <button className="text-white bg-accent rounded px-2 py-1" onClick={()=>onPlayerAction('play',sync.currentTime)}>继续播放</button>}
+            </div>
+          </>}
         </div>
       )}
+      {sync?.action==='timeout' && !settings && <div className="absolute top-16 left-3 text-sm bg-black/75 p-2 rounded">等待超时，已暂停，点击播放继续</div>}
 
       {settings && <div className="absolute inset-0 z-40 bg-black/40 flex justify-end" onClick={()=>setSettings(false)}>
-        <div role="dialog" aria-label="本机播放设置" className="w-64 max-w-full bg-black/90 p-4 overflow-y-auto text-sm space-y-3"
+        <div role="dialog" aria-label="播放设置" className="w-64 max-w-full bg-black/90 p-4 overflow-y-auto text-sm space-y-3"
           onClick={e=>e.stopPropagation()} onTouchMove={e=>e.stopPropagation()}>
-          <div className="sticky -top-4 z-10 bg-black py-1 flex items-center justify-between"><strong>本机播放设置</strong>
+          <div className="sticky -top-4 z-10 bg-black py-1 flex items-center justify-between"><strong>播放设置</strong>
             <button className="text-gray-300 px-2 py-1" onClick={()=>setSettings(false)}>完成</button>
           </div>
           <label className="block">音量 · {silent?'静音':audio.level+'%'}
@@ -455,6 +453,25 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
             </select>
           </label>
           <button className="text-gray-300 py-2" onClick={()=>{setBrightness(100);setFraming('auto')}}>重置画面</button>
+          {isHost && <label className="flex items-center gap-2 py-1">
+            <input type="checkbox" className="accent-accent" checked={!!sync?.autoWait} onChange={e=>toggleWait(e.target.checked)}/>
+            房间同步等待缓冲
+          </label>}
+          {isHost && <label className="flex items-center gap-2 py-1">
+            <input type="checkbox" className="accent-accent" disabled={!connected} checked={!!roomState.allowSeek}
+              onChange={e=>toggleSeek(e.target.checked)}/>允许成员调进度
+          </label>}
+          {!isHost && <p className="text-xs text-gray-400">{roomState.allowSeek?'可拖动进度条':'仅房主可调进度'} · 可暂停和播放</p>}
+          {metrics && <div className="space-y-1 rounded-lg bg-white/10 p-3 text-xs text-gray-200 tabular-nums">
+            <strong className="text-white">播放信息</strong>
+            <p>{original?'原片':tier||'自动'} · {metrics.width}×{metrics.height}</p>
+            <p>已缓冲 {metrics.buffer} 秒 · {metrics.rate} 倍速</p>
+            {metrics.total!=null && <p>掉帧 {metrics.dropped} / {metrics.total}</p>}
+            {metrics.size && <><p>分片 {metrics.size} MB · 首字节 {metrics.ttfb} 秒</p>
+            <p>下载 {metrics.download} 秒 · {metrics.mode}</p>
+            {metrics.encode!=null && <p>分片生成耗时 {metrics.encode} 秒</p>}</>}
+            {peer && <p>对方 {formatTime(peer.currentTime)} · {peer.isBuffering?'缓冲中':'在线'}</p>}
+          </div>}
           {captions.length>0 && <div className="space-y-3 border-t border-white/20 pt-3">
             {subtitleMenu}
             {selected?.pgs ? <PgsOptions style={subtitleStyle} change={changeStyle}/>
@@ -499,37 +516,40 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
                 setPreview(null)
               }}
               onPointerCancel={()=>{dragging.current=false;setPreview(null)}}
-              onChange={e=>dragging.current?setPreview(Number(e.target.value)):seekTo(Number(e.target.value))}
+              onChange={e=>{
+                if(dragging.current)setPreview(Number(e.target.value))
+                else if(e.nativeEvent.type==='input')seekTo(Number(e.target.value))
+              }}
               className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
               style={{touchAction:'none', cursor: canSeek ? 'pointer' : 'not-allowed' }}
             />
           </div>
 
           {/* 按钮区 */}
-          <div className="flex items-center gap-1 sm:gap-3">
-            {canSeek && <button onClick={() => seek(-10)} className="text-white/70 hover:text-white p-1">
+          <div className="ss-controls flex items-center">
+            {canSeek && <button aria-label="后退 10 秒" onClick={() => seek(-10)} className="ss-skip text-white/70 hover:text-white p-1">
               <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
                 <path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/>
               </svg>
             </button>}
-            <button disabled={!connected} aria-label={isPlaying?'暂停播放':'播放影片'}
+            <button disabled={!connected || !!sync?.waitingFor} aria-label={sync?.waitingFor?'正在同步缓冲':isPlaying?'暂停播放':'播放影片'}
               onClick={togglePlayback}
               className="w-9 h-9 bg-white/10 hover:bg-white/20 rounded-full flex items-center justify-center text-white"
             >
-              {isPlaying ? (
+              {sync?.waitingFor ? <span className="w-4 h-4 rounded-full border-2 border-white/30 border-t-white animate-spin"/> : isPlaying ? (
                 <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
               ) : (
                 <svg className="w-4 h-4 ml-0.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
               )}
             </button>
-            {canSeek && <button onClick={() => seek(10)} className="text-white/70 hover:text-white p-1">
+            {canSeek && <button aria-label="前进 10 秒" onClick={() => seek(10)} className="ss-skip text-white/70 hover:text-white p-1">
               <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
                 <path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/>
               </svg>
             </button>}
 
             <span className="text-xs text-white/70 min-w-0 tabular-nums">
-              {formatTime(preview??currentTime)} / {formatTime(duration)}
+              {formatTime(preview??currentTime)}<span className="ss-duration"> / {formatTime(duration)}</span>
             </span>
 
             <div className="flex-1" />
@@ -542,8 +562,17 @@ export default function VideoPlayer({ connected, src, roomState, isHost, onPlaye
             </button>
             <input type="range" aria-label="音量" title={audio.level+'%'} value={silent?0:audio.level}
               onChange={changeVolume} className="volume-slider w-24 accent-accent"/>
+            <div className="ss-switch">
+              <span aria-hidden="true">{original?'原片':'自动'}</span>
+              <select className="ss-quality"  aria-label="播放画质" value={original?'source':'auto'}
+              onFocus={()=>clearTimeout(controlsTimer.current)} onBlur={showControlsTemp}
+              onChange={e=>{selectSource(e.target.value==='source');showControlsTemp()}}>
+              <option value="auto">{sourceInfo?.width>=1920?'1080P · ':''}自动{!original && tier?' ('+tier+')':''}</option>
+              <option value="source">原片{original && sourceInfo?' · '+sourceInfo.width+'×'+sourceInfo.height:''}</option>
+              </select>
+            </div>
             {captions.length>0 && !settings && <div className="subtitle-shortcut max-w-32">{subtitleMenu}</div>}
-            <button className="text-xs shrink-0 p-1" aria-label="播放设置" onClick={()=>setSettings(true)}>设置</button>
+            <button className="text-xs shrink-0 p-1" aria-label="播放设置" onClick={()=>setSettings(true)}><Icon name="sliders"/></button>
             <button aria-label={isFullscreen?'退出全屏':'全屏'} onClick={toggleFullscreen} className="text-white/70 hover:text-white p-1">
               {isFullscreen ? (
                 <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">

@@ -1,14 +1,18 @@
+import {Icon} from '../components/Cinema'
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
-import { getSocket, disconnectSocket } from '../utils/socket'
+import { getSocket } from '../utils/socket'
 import { withBase } from '../utils/path'
-import { roomApi } from '../utils/api'
+
 import VideoPlayer from '../components/VideoPlayer/VideoPlayer'
 import ChatPanel from '../components/ChatPanel/ChatPanel'
 import RoomMemberList from '../components/RoomMemberList/RoomMemberList'
 
-const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
+function roomLayout() {
+  if (matchMedia('(orientation: landscape) and (max-height: 540px)').matches) return 'compact'
+  return matchMedia('(orientation: portrait), (max-width: 560px)').matches ? 'stacked' : 'wide'
+}
 
 export default function RoomPage() {
   const { roomId } = useParams()
@@ -21,8 +25,31 @@ export default function RoomPage() {
   const [members, setMembers] = useState([])
   const [messages, setMessages] = useState([])
   const [sidePanel, setSidePanel] = useState('chat') // chat | members
-  const [showMobilePanel, setShowMobilePanel] = useState(false)
+  const [layout, setLayout] = useState(roomLayout)
+  const [panelOpen, setPanelOpen] = useState(layout !== 'compact')
+  useEffect(() => {
+    let width = window.innerWidth
+    let previous = roomLayout()
+    function resize() {
+      // A keyboard can make a portrait viewport wider than it is tall.
+      // Preserve both the panel and its layout during height-only changes.
+      const typing = document.activeElement?.matches('.ss-chat input')
+      if (typing && window.innerWidth === width) return
+      width = window.innerWidth
+      const next = roomLayout()
+      if (next === previous) return
+      if (next === 'compact' || previous === 'compact') {
+        setPanelOpen(typing || next !== 'compact')
+      }
+      previous = next
+      setLayout(next)
+    }
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
   const [error, setError] = useState(null)
+  const [peer,setPeer]=useState(null)
+  const [replaced,setReplaced]=useState(false)
   const [lastSync, setLastSync] = useState(null)
 
   // 连接 WebSocket
@@ -35,6 +62,9 @@ export default function RoomPage() {
       socket.on(event, handler)
       listeners.push([event, handler])
     }
+    let taken=false
+    setReplaced(false)
+    setPeer(null)
     let password
     let delay = 0
     const join = () => socket.emit('room:join', { roomId: Number(roomId), password })
@@ -47,13 +77,20 @@ export default function RoomPage() {
     }
     const sample = data => ({ ...data, received: performance.now(), delay })
     function connect() {
+      if(taken)return
       setError(null)
       measure()
       join()
     }
+    function refresh(){
+      if(document.hidden || !socket.connected || taken)return
+      measure()
+      socket.emit('player:snapshot',{roomId:Number(roomId)})
+    }
+    document.addEventListener('visibilitychange',refresh)
     const timer = setInterval(measure, 15000)
     listen('connect', connect)
-    listen('disconnect', () => setConnected(false))
+    listen('disconnect', () => {setConnected(false);setPeer(null)})
     listen('connect_error', () => setConnected(false))
 
     // 房间状态
@@ -76,7 +113,15 @@ export default function RoomPage() {
     // 播放同步
     listen('player:sync', (data) => {
       setLastSync(sample(data))
-      setRoomState(prev => prev ? { ...prev, status: data.action === 'play' ? 'playing' : data.action === 'pause' ? 'paused' : prev.status } : prev)
+      setRoomState(prev=>prev && prev.status!==data.status ? {...prev,status:data.status} : prev)
+    })
+
+    listen('member:state',setPeer)
+    listen('room:replaced',data=>{
+      if(Number(roomId)!==data.roomId)return
+      taken=true
+      setReplaced(true)
+      setConnected(false)
     })
 
     // 聊天消息
@@ -103,6 +148,7 @@ export default function RoomPage() {
 
     // 成员离开
     listen('room:member_leave', (data) => {
+      setPeer(null)
       setMembers(prev => prev.map(m => m.user_id === data.userId ? { ...m, is_online: 0 } : m))
       setMessages(prev => [...prev, {
         userId: 0,
@@ -127,7 +173,7 @@ export default function RoomPage() {
 
     // 错误
     listen('error', (data) => {
-      if(data.code==='NOT_HOST')return join()
+      if(data.code==='NOT_HOST')return refresh()
       if (data.code === 'WRONG_PASSWORD') {
         password = window.prompt(password ? '密码错误，请重新输入' : '请输入私密房间密码')
         if (password) return join()
@@ -138,9 +184,10 @@ export default function RoomPage() {
 
     if (socket.connected) connect()
     return () => {
+      document.removeEventListener('visibilitychange',refresh)
       clearInterval(timer)
       for (const [event, handler] of listeners) socket.off(event, handler)
-      if (socket.connected) socket.emit('room:leave', { roomId: Number(roomId) })
+      if (!taken && socket.connected) socket.emit('room:leave', { roomId: Number(roomId) })
     }
   }, [roomId, user?.id])
 
@@ -165,29 +212,20 @@ export default function RoomPage() {
     })
   }, [roomId])
 
-  // 发送心跳
-  useEffect(() => {
-    if (!connected || !roomState) return
-    const interval = setInterval(() => {
-      const video = document.querySelector('video')
-      if (video) {
-        socketRef.current?.emit('player:heartbeat', {
-          roomId: parseInt(roomId),
-          currentTime: video.currentTime,
-          isBuffering: video.readyState < 3
-        })
-      }
-    }, 3000)
-    return () => clearInterval(interval)
-  }, [connected, roomState, roomId])
+  const report=useCallback((data,holding)=>{
+    const socket=socketRef.current
+    if(!socket?.connected)return
+    const channel=holding ? socket : socket.volatile
+    channel.emit('player:heartbeat',{...data,roomId:Number(roomId)})
+  },[roomId])
 
-  // 离开房间
-  const handleLeave = async () => {
-    try {
-      await roomApi.leave(roomId)
-    } catch {}
-    navigate('/')
-  }
+  const onlineMembers = connected ? members.filter(member => member.is_online) : []
+  const peerOnline = onlineMembers.some(member => member.user_id !== user?.id)
+  const handleLeave=()=>navigate('/')
+  if(replaced)return <div className="min-h-screen grid place-items-center text-center"><div>
+    <p>此账号已在另一台设备进入房间</p>
+    <button onClick={handleLeave} className="mt-4 px-4 py-2 bg-accent rounded-lg">返回首页</button>
+  </div></div>
 
   if (error) {
     return (
@@ -203,61 +241,18 @@ export default function RoomPage() {
   }
 
   return (
-    <div className={`watch-room bg-dark-900 flex flex-col overflow-hidden ${isMobile?'handheld':''}`}
-    >
-      {/* 顶部栏 */}
-      <header className="shrink-0 bg-dark-800 border-b border-dark-700 px-3 sm:px-4 h-12 flex items-center justify-between"
-      >
-        <div className="flex items-center gap-3 min-w-0"
-        >
-          <button onClick={handleLeave} className="text-gray-400 hover:text-white p-1"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M10.5 19.5L3 12m0 0l7.5-7.5M3 12h18" />
-            </svg>
-          </button>
-          <div className="min-w-0"
-          >
-            <h1 className="text-sm font-medium truncate"
-            >{roomState?.videoTitle || '加载中...'}</h1>
-          </div>
-        </div>
-        <div className="flex items-center gap-2 shrink-0"
-        >
-          {!connected && (
-            <span className="text-xs text-red-400 bg-red-400/10 px-2 py-0.5 rounded"
-            >连接中…</span>
-          )}
-          {roomState?.isHost ? (
-            <label className="flex items-center gap-2 text-xs cursor-pointer py-2">
-              <span className="text-yellow-400 hidden sm:inline">房主</span>
-              <input type="checkbox" className="accent-accent w-4 h-4" disabled={!connected}
-                checked={!!roomState.allowSeek}
-                onChange={e=>{
-                  const allowed=e.target.checked
-                  if(!socketRef.current?.connected)return
-                  setRoomState(prev=>({...prev,allowSeek:allowed}))
-                  socketRef.current.emit('room:seek-permission',{roomId:Number(roomId),allowed})
-                }}/>
-              允许成员调进度
-            </label>
-          ) : roomState && <span className="text-xs text-gray-300">{roomState.allowSeek?'可调进度':'仅房主可调进度'}</span>}
-          {/* 移动端面板切换 */}
-          <button aria-label="切换聊天面板" aria-expanded={showMobilePanel}
-              onClick={() => setShowMobilePanel(!showMobilePanel)}
-              className="watch-toggle text-gray-400 hover:text-white p-1"
-            >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24"
-              >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-              </svg>
-            </button>
-        </div>
+    <div data-layout={layout} className="watch-room bg-dark-900 flex flex-col overflow-hidden">
+      <header className="ss-watchbar">
+        <button onClick={handleLeave} aria-label="返回片库"><Icon name="back"/></button>
+        <h1 className="truncate">{roomState?.videoTitle||'正在加入房间…'}</h1>
+        <span className="ss-role">{roomState?.isHost?'房主':roomState?.allowSeek?'可调进度':'成员'}</span>
+        <button aria-label="切换聊天面板" aria-expanded={panelOpen} onClick={()=>setPanelOpen(!panelOpen)}>
+          <Icon name="chat"/><span>聊天</span>
+        </button>
       </header>
 
       {/* 主内容区 */}
-      <div className={`watch-main flex-1 min-h-0 flex ${showMobilePanel ? 'panel-open' : ''} overflow-hidden`}
+      <div className={`watch-main flex-1 min-h-0 flex ${panelOpen ? 'panel-open' : ''} overflow-hidden`}
       >
         {/* 播放器区域 */}
         <div className="watch-stage flex flex-1 flex-col min-h-0 min-w-0"
@@ -269,6 +264,15 @@ export default function RoomPage() {
               roomState={{ ...roomState, lastSync }}
               isHost={roomState?.isHost || false}
               onPlayerAction={handlePlayerAction}
+              report={report}
+              peer={peer}
+              peerOnline={peerOnline}
+              toggleSeek={allowed=>{
+                if(!socketRef.current?.connected)return
+                setRoomState(prev=>({...prev,allowSeek:allowed}))
+                socketRef.current.emit('room:seek-permission',{roomId:Number(roomId),allowed})
+              }}
+              toggleWait={enabled=>socketRef.current?.emit('room:auto-wait',{roomId:Number(roomId),enabled})}
             />
           ) : (
             <div className="flex-1 flex items-center justify-center bg-black"
@@ -278,10 +282,10 @@ export default function RoomPage() {
             </div>
           )}
 
-          <div className="shrink-0 px-4 py-2 border-t border-dark-700 flex items-center justify-between">
-            <span className="text-sm text-gray-300">
-              {!connected ? '正在连接房间…' : members.some(m => m.is_online && m.user_id !== user?.id)
-                ? '对方已加入' : '等待对方加入'}
+          <div className="ss-watchstatus">
+            <span data-online={peerOnline}>
+              {!connected ? '正在连接房间…' : peerOnline
+                ? peer?.isBuffering?'对方正在缓冲':lastSync?.waitingFor?'正在同步缓冲':lastSync?.status==='playing'?'同步播放中':'已连接 · 暂停中' : '等待对方加入'}
             </span>
             <button
               onClick={async () => {
@@ -318,23 +322,22 @@ export default function RoomPage() {
                 }`}
                 onClick={() => setSidePanel('members')}
               >
-                成员
+                成员 · {onlineMembers.length}
               </button>
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-3"
             >
               {sidePanel === 'chat' ? (
-                <ChatPanel
+                <ChatPanel open={panelOpen}
                   messages={messages}
                   onSend={handleSendMessage}
                   currentUser={user}
                 />
               ) : (
                 <RoomMemberList
-                  members={members}
+                  onlineMembers={onlineMembers}
                   currentUserId={user?.id}
-                  hostId={members.find(m => m.role === 'host')?.user_id}
                 />
               )}
             </div>

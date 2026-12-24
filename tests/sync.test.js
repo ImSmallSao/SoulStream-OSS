@@ -16,9 +16,10 @@ test('双人私密房间同步', {timeout:55000}, async t => {
   db.init()
   db.getDb().exec(`INSERT INTO users(username,password) VALUES ('a','a'),('b','b');
     INSERT INTO videos(title) VALUES ('demo');
-    INSERT INTO rooms(name,video_id,owner_id,is_private,password) VALUES ('test',1,1,1,'abc');`)
+    INSERT INTO rooms(name,video_id,owner_id,is_private,password) VALUES ('test',1,1,1,'abc');
+    INSERT INTO room_members(room_id,user_id,socket_id,is_online) VALUES (1,1,'stale',1),(1,2,NULL,0);`)
   const secret = require('node:crypto').randomUUID()
-  const proc = spawn(process.execPath,[__dirname+'/../server/server.js'],{env:{...process.env,NODE_ENV:'test',DATA_DIR:dir,MEDIA_DIR:dir+'/media',UPLOAD_DIR:dir+'/uploads',STREAM_DIR:dir+'/streams',IMPORT_DIR:'',JWT_SECRET:secret,PORT:'39178',HOST:'127.0.0.1'},stdio:['ignore','pipe','inherit']})
+  const proc = spawn(process.execPath,[__dirname+'/../server/server.js'],{env:{PATH:process.env.PATH,DB_PATH:process.env.DB_PATH,HW_ACCEL:'cpu',NODE_ENV:'test',DATA_DIR:dir,MEDIA_DIR:dir+'/media',UPLOAD_DIR:dir+'/uploads',STREAM_DIR:dir+'/streams',IMPORT_DIR:'',JWT_SECRET:secret,PORT:'39178',HOST:'127.0.0.1'},stdio:['ignore','pipe','inherit']})
   t.after(()=>{ proc.kill(); db.getDb().close(); fs.rmSync(dir,{recursive:true}) })
   await new Promise(resolve=>proc.stdout.on('data',b=>{if(b.toString().includes('Server Running'))resolve()}))
   function client(userId){
@@ -26,6 +27,7 @@ test('双人私密房间同步', {timeout:55000}, async t => {
     t.after(()=>{socket.disconnect()})
     return socket
   }
+  assert.equal(db.getDb().prepare('SELECT count(*) n FROM room_members WHERE is_online=1').get().n,0)
   const host=client(1), guest=client(2)
   async function join(socket,password,name='room:state'){
     const result=event(socket,name)
@@ -35,7 +37,16 @@ test('双人私密房间同步', {timeout:55000}, async t => {
   const endpoint='http://127.0.0.1:39178/api/original/1'
   const access=userId=>fetch(endpoint,{method:'POST',headers:{authorization:'Bearer '+jwt.sign({userId},secret)}})
   assert.equal((await access(2)).status,403)
+  const old=client(1)
+  const first=await join(old)
+  assert.equal(first.isHost,true)
+  assert.deepEqual(first.members.map(m=>m.user_id),[1])
+  assert.ok(!('socket_id' in first.members[0]))
+  const replaced=event(old,'room:replaced')
   assert.equal((await join(host)).isHost,true)
+  assert.equal((await replaced).roomId,1)
+  old.emit('room:leave',{roomId:1})
+  old.disconnect()
   const grant=await access(1)
   assert.equal(grant.status,200)
   const cookie=grant.headers.get('set-cookie').split(';')[0]
@@ -67,7 +78,52 @@ test('双人私密房间同步', {timeout:55000}, async t => {
   }
   await control('play',30,host)
   await new Promise(r=>setTimeout(r,400))
-  assert.ok((await join(guest,'abc')).currentTime>=30.35)
+  const initial=await join(guest,'abc')
+  assert.ok(initial.currentTime>=30.35)
+  const beat=(s,revision,ready,currentTime=30.2)=>s.emit('player:heartbeat',{roomId:1,currentTime,revision,isBuffering:!ready,ready})
+  const held=event(host,'player:sync')
+  beat(guest,initial.revision,false)
+  const waiting=await held
+  assert.equal(waiting.waitingFor,2)
+  assert.equal(waiting.status,'paused')
+  assert.equal(waiting.currentTime,30.2)
+  const resumed=event(host,'player:sync')
+  beat(guest,waiting.revision,true)
+  beat(host,waiting.revision,true)
+  const running=await resumed
+  assert.equal(running.action,'resume')
+  const second=event(host,'player:sync')
+  beat(guest,running.revision,false)
+  const revision=(await second).revision
+  // Seeking during a stall must invalidate old confirmations but retain auto-resume.
+  const movedHold=event(host,'player:sync')
+  host.emit('player:action',{roomId:1,action:'seek',currentTime:64})
+  const seekHold=await movedHold
+  assert.equal(seekHold.action,'seek')
+  assert.equal(seekHold.currentTime,64)
+  assert.equal(seekHold.waitingFor,2)
+  assert.ok(seekHold.revision>revision)
+  beat(host,revision,true,64)
+  beat(guest,revision,true,64)
+  const refresh=event(host,'player:sync')
+  host.emit('player:snapshot',{roomId:1})
+  const snapshot=await refresh
+  assert.equal(snapshot.action,'refresh')
+  assert.equal(snapshot.revision,seekHold.revision)
+  assert.equal(snapshot.waitingFor,2)
+  const newResume=event(host,'player:sync')
+  beat(host,seekHold.revision,true,64)
+  beat(guest,seekHold.revision,true,64)
+  const atTarget=await newResume
+  assert.equal(atTarget.action,'resume')
+  assert.ok(atTarget.currentTime>=64 && atTarget.currentTime<64.05) // snapshot includes the running clock
+  const third=event(host,'player:sync')
+  beat(guest,atTarget.revision,false,64)
+  const pausedRevision=(await third).revision
+  await control('pause',64,host)
+  beat(host,pausedRevision,true,64)
+  beat(guest,pausedRevision,true,64)
+  assert.equal((await join(guest,'abc')).status,'paused')
   await control('seek',81,guest)
   await control('pause',82,guest)
   async function denied(name,data){

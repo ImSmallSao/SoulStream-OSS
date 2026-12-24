@@ -46,7 +46,7 @@ export const videoApi = {
   uploadChunk: (id, formData) => api.post(`/videos/${id}/chunk`, formData, {
     headers: { 'Content-Type': 'multipart/form-data' }
   }),
-  finalize: (id) => api.post(`/videos/${id}/finalize`),
+  finalize: (id, data) => api.post(`/videos/${id}/finalize`, data),
   delete: (id) => api.delete(`/videos/${id}`),
   moveToFolder: (id, folderId) => api.put(`/videos/${id}/folder`, { folderId }),
   // 文件夹管理

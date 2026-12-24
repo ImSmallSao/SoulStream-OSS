@@ -41,17 +41,10 @@
 .watch-surface { position: absolute; inset: 0; touch-action: manipulation; }
 .watch-surface video { touch-action: none; }
 .watch-panel { width: min(20rem, 35vw); }
-.watch-toggle { display: none; }
-.handheld .watch-toggle { display: block; }
-.handheld .watch-main:not(.panel-open) .watch-panel { display: none; }
-@media (max-width: 900px), (orientation: portrait) {
-  .watch-toggle { display: block; }
-  .watch-main:not(.panel-open) .watch-panel { display: none; }
-}
-@media (orientation: portrait), (max-width: 560px) {
-  .watch-main { flex-direction: column; }
-  .watch-panel { flex: 1; width: 100%; border-left: none; }
-  .watch-main.panel-open .watch-stage { flex: 0 0 min(calc(56.25vw + 49px), 58%); }
+.watch-room[data-layout="stacked"] .watch-main { flex-direction: column; }
+.watch-room[data-layout="stacked"] .watch-panel { flex: 1; width: 100%; border-left: none; }
+.watch-room[data-layout="stacked"] .panel-open .watch-stage {
+  flex: 0 0 min(calc(56.25vw + 49px), 58%, max(0px, 100% - 154px));
 }
 .watch-player.expanded {
   position: fixed;

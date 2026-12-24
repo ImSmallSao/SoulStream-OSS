@@ -340,6 +340,7 @@ router.get('/videos', authMiddleware, requireReviewer, (req, res) => {
     ${where}
     ORDER BY v.created_at DESC LIMIT 100
   `).all(...(status ? [status] : []));
+  for (const video of videos) { delete video.file_path; delete video.hls_path; }
   res.json({ videos });
 });
 
@@ -358,16 +359,12 @@ router.delete('/videos/:id', authMiddleware, requireReviewer, (req, res) => {
     }
   }
 
-  // 删除文件
-  const fs = require('fs');
-  const path = require('path');
-  const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(__dirname, '..', '..', 'uploads');
-  const STREAM_DIR = process.env.STREAM_DIR || path.join(__dirname, '..', '..', 'streams');
-  [path.join(UPLOAD_DIR, String(video.id)), path.join(STREAM_DIR, String(video.id))].forEach(dir => {
-    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
-  });
-  db.prepare("DELETE FROM videos WHERE id = ?").run(video.id);
-  auditLog(req.userId, 'delete_video', 'video', video.id, { title: video.title }, getClientIp(req));
+  if (['queued','processing'].includes(video.status))
+    return res.status(409).json({message:'请等待影片处理完成'})
+  db.transaction(() => {
+    db.prepare("UPDATE videos SET deleted_at=strftime('%Y-%m-%d %H:%M:%f','now') WHERE id=?").run(video.id)
+    auditLog(req.userId,'trash_video','video',video.id,{title:video.title},getClientIp(req))
+  })()
   res.json({ success: true });
 });
 
@@ -397,6 +394,7 @@ router.get('/rooms', authMiddleware, requireReviewer, (req, res) => {
     JOIN users u ON r.owner_id = u.id
     ORDER BY r.created_at DESC LIMIT 100
   `).all();
+  for(const room of rooms)delete room.password
   res.json({ rooms });
 });
 
@@ -414,6 +412,7 @@ router.delete('/rooms/:id', authMiddleware, requireReviewer, (req, res) => {
     }
   }
   db.prepare("DELETE FROM rooms WHERE id = ?").run(room.id);
+  req.app.locals.roomClosed?.(room.id)
   auditLog(req.userId, 'close_room', 'room', room.id, { name: room.name }, getClientIp(req));
   res.json({ success: true });
 });

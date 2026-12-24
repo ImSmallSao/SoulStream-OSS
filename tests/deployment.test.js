@@ -58,13 +58,29 @@ test('空库初始化、改密、分片合并、重启、子目录和代理', {t
     const res=await fetch(url+'/api/videos/'+id+'/chunk',{method:'POST',body:form,headers:{authorization:'Bearer '+token}})
     assert.equal(res.status,200)
   }
-  assert.equal((await post('videos/'+id+'/finalize',{},token)).status,200)
+  assert.equal((await post('videos/'+id+'/finalize',{totalChunks:3,size:bytes.length},token)).status,400)
+  assert.ok(fs.existsSync(dir+'/uploads/'+id+'/chunk_0'))
+  assert.equal((await post('videos/'+id+'/finalize',{totalChunks:2,size:bytes.length},token)).status,200)
   assert.deepEqual(fs.readFileSync(dir+'/uploads/'+id+'/original.mp4'),bytes)
   await stop()
+  // Model a shutdown after the merged original was committed, mid-probe.
+  const Database=require('../server/node_modules/better-sqlite3')
+  const db=new Database(dir+'/database.sqlite')
+  db.prepare("UPDATE videos SET status='processing',duration=NULL WHERE id=?").run(id)
+  const missing=db.prepare("INSERT INTO videos(title,status,owner_id) VALUES ('missing','processing',1)").run().lastInsertRowid
+  db.close()
+  const get=route=>fetch(origin+'/api/'+route,{headers:{authorization:'Bearer '+token}}).then(r=>r.json())
   for (const prefix of [base,'/']){
     await start(prefix,true)
     assert.equal((await fetch(origin+'/api/auth/me',{headers:{authorization:'Bearer '+token}})).status,200)
     assert.ok(!fs.existsSync(file))
+    for(let n=0;n<100 && (await get('live-status')).importing;n++)
+      await new Promise(done=>setTimeout(done,50))
+    const ready=(await get('videos/'+id)).video
+    assert.equal(ready.status,'ready')
+    assert.ok(ready.duration>0)
+    assert.equal((await get('videos/'+missing)).video.status,'error')
+    assert.equal((await get('live-status')).importing,0)
     await stop()
   }
 })

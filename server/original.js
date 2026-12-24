@@ -67,12 +67,31 @@ async function remux(req,res,input,meta) {
   ff.stdout.pipe(res,{end:false})
 }
 
+function mediaKey(id,file){
+  const stat=fs.statSync(file.input)
+  return [id,stat.dev,stat.ino,stat.mtimeMs,stat.size].join(':')
+}
+// Keep no HTTP request, response or open descriptor in the rolling window.
+function opener(db,disk,meta){
+  return ()=>{
+    const file=source(db,disk,meta.videoId)
+    try{
+      if(mediaKey(meta.videoId,file)!==meta.key)throw Error('影片已变更')
+      return file
+    }catch(e){file.close();throw e}
+  }
+}
 function register(app,db,disk,io) {
   const tickets=new Map()
-  app.get('/api/live-status',authMiddleware,requireAdmin,(req,res)=>res.json({...live.status(),importing:db.prepare("SELECT COUNT(*) n FROM videos WHERE status IN ('processing','queued')").get().n}))
+  const importing=db.prepare(`SELECT
+    (SELECT COUNT(*) FROM videos WHERE status IN ('processing','queued')) +
+    (SELECT COUNT(*) FROM disk_captions WHERE status='queued') AS n`)
+  app.get('/api/live-status',authMiddleware,requireAdmin,(req,res)=>res.json({
+    ...live.status(),importing:importing.get().n,importRevision:disk.revision
+  }))
   const prefix='/api/original/:room'
   function membership(room,user) {
-    const member=db.prepare(`SELECT r.video_id,v.status,m.socket_id FROM room_members m
+    const member=db.prepare(`SELECT r.video_id,r.status AS roomStatus,v.status,m.socket_id FROM room_members m
       JOIN rooms r ON m.room_id=r.id JOIN videos v ON v.id=r.video_id JOIN users u ON m.user_id=u.id
       WHERE m.room_id=? AND m.user_id=? AND m.is_online=1 AND u.is_banned=0`).get(room,user)
     if(!member || !io.sockets.sockets.get(member.socket_id)?.rooms.has('room:'+room))return null
@@ -94,18 +113,25 @@ function register(app,db,disk,io) {
         level:v.level,profile:v.profile,audio:!!audio,type:direct?'video/mp4':webm?'video/webm':null}
       if(!req.body?.live && !meta.type && (!meta.duration||!['h264','hevc'].includes(meta.codec)))return res.sendStatus(415)
       const socket=io.sockets.sockets.get(member.socket_id)
-      if(!socket)return res.sendStatus(403)
+      // The user may have left or switched rooms while ffprobe was running.
+      if(res.destroyed)return
+      const current=membership(room,req.userId)
+      if(!socket || current?.socket_id!==member.socket_id || current.video_id!==member.video_id)
+        return res.sendStatus(403)
+      if(!req.body?.live)live.release(socket.id,true)
       const id=socket.data.originalTicket || randomBytes(24).toString('hex')
       if(!socket.data.originalTicket) {
         socket.data.originalTicket=id
-        socket.once('disconnect',()=>tickets.delete(id))
+        socket.once('disconnect',()=>{
+          clearTimeout(tickets.get(id)?.timer)
+          tickets.delete(id)
+        })
       }
       clearTimeout(tickets.get(id)?.timer)
       const expire=()=>tickets.delete(id)
       const timer=setTimeout(expire,12*3600000)
       timer.unref()
-      const stat=fs.statSync(file.input)
-      const key=[member.video_id,stat.dev,stat.ino,stat.mtimeMs,stat.size].join(':')
+      const key=mediaKey(member.video_id,file)
       tickets.set(id,{user:req.userId,room,member,meta:{...meta,key,stream:v,videoId:member.video_id},timer})
       res.cookie('soulSource'+room,id,{httpOnly:true,sameSite:'strict',maxAge:12*3600000,path:(process.env.BASE_PATH||'')+'/api/original/'+room})
       require('./middleware/auth').issueMediaCookie(res,req.userId)
@@ -133,7 +159,7 @@ function register(app,db,disk,io) {
       if(chunk){
         socket.once('disconnect',cancel)
         res.once('close',()=>socket.off('disconnect',cancel))
-        return await live.segment(()=>source(db,disk,current.video_id),{...grant.meta,client:current.socket_id,tier:chunk[1]||'standard'},Number(chunk[2]),res)
+        return await live.segment(opener(db,disk,grant.meta),{...grant.meta,managed:true,starting:current.roomStatus==='waiting',room,client:current.socket_id,tier:chunk[1]||'standard'},Number(chunk[2]),res)
       }
       const sub=/^pgs-(\d+)-(\d+)\.sup$/.exec(part)
       if(sub){

@@ -33,6 +33,17 @@ class TranscodeLoad {
     if(this.cap && tier==='smooth' && !preload)this.limit('smooth','跟随较低的播放档位')
     return this.cap?minimum(this.cap,tier):tier
   }
+  // Two independent bitrates on a shared device can consume all available
+  // time even if neither individual encode has hit 3.2s yet. Only intervene
+  // on sustained encoder pressure AND a viewer about to run dry.
+  predict(now,atRisk){
+    this.expire(now)
+    if(this.cap || !atRisk)return
+    const requested=new Set([...this.clients.values()].map(c=>c.tier))
+    if(requested.size<2)return
+    if([...this.samples.values()].filter(s=>s.ms>=2600).length>=2)
+      this.limit([...requested].reduce(minimum),'双档连续转码偏慢，播放缓存不足')
+  }
   record(index,ms,now,generation){
     this.expire(now)
     if(generation!==this.generation)return

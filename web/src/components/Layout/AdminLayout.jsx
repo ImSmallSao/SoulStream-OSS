@@ -1,15 +1,16 @@
+import logo from '../../logo.svg'
 import { NavLink, useNavigate } from 'react-router-dom'
 import { useEffect } from 'react'
 import { useAuthStore } from '../../stores/authStore'
 
 const adminMenu = [
-  { path: '/admin', label: '仪表盘', icon: '📊', end: true, adminOnly: true },
-  { path: '/admin/users', label: '用户管理', icon: '👥', adminOnly: true },
-  { path: '/admin/invites', label: '邀请码', icon: '🎟️', adminOnly: true },
-  { path: '/admin/videos', label: '视频审核', icon: '🎬', adminOnly: false },
-  { path: '/admin/rooms', label: '房间管理', icon: '🏠', adminOnly: false },
-  { path: '/admin/settings', label: '系统设置', icon: '⚙️', adminOnly: true },
-  { path: '/admin/audit', label: '审计日志', icon: '📋', adminOnly: true },
+  { path: '/admin', label: '仪表盘', end: true, adminOnly: true },
+  { path: '/admin/users', label: '用户管理', adminOnly: true },
+  { path: '/admin/invites', label: '邀请码', adminOnly: true },
+  { path: '/admin/videos', label: '视频审核', adminOnly: false },
+  { path: '/admin/rooms', label: '房间管理', adminOnly: false },
+  { path: '/admin/settings', label: '系统设置', adminOnly: true },
+  { path: '/admin/audit', label: '审计日志', adminOnly: true },
 ]
 
 export default function AdminLayout({ children, title }) {
@@ -33,14 +34,12 @@ export default function AdminLayout({ children, title }) {
   if (!isReviewer) return null
 
   return (
-    <div className="min-h-screen bg-dark-900 flex">
+    <div className="ss-admin min-h-screen bg-dark-900 flex">
       {/* 侧边栏 */}
       <aside className="w-56 bg-dark-800 border-r border-dark-700 flex flex-col shrink-0">
         <div className="px-4 py-4 border-b border-dark-700">
           <NavLink to="/" className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-accent rounded-lg flex items-center justify-center">
-              <span className="text-white font-bold text-sm">S</span>
-            </div>
+            <img src={logo} alt="" width="36" height="36"/>
             <div>
               <div className="text-sm font-bold">SoulStream</div>
               <div className="text-[10px] text-gray-500">管理后台</div>
@@ -62,7 +61,7 @@ export default function AdminLayout({ children, title }) {
                 }`
               }
             >
-              <span>{item.icon}</span>
+
               <span>{item.label}</span>
             </NavLink>
           ))}

@@ -10,7 +10,7 @@ const size=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GB':n>=1048576?(n/104857
 const status={paused:'已停止',queued:'排队中',processing:'读取中',done:'已完成',error:'失败'}
 const message=e=>e.response?.data?.message||e.message
 
-export default function ScanImportModal({folders,onClose,onSuccess}){
+export default function ScanImportModal({folders,onClose,onSuccess,subtitleTarget}){
   const [dir,setDir]=useState('')
   const [items,setItems]=useState([])
   const [query,setQuery]=useState('')
@@ -57,7 +57,7 @@ export default function ScanImportModal({folders,onClose,onSuccess}){
     action(async()=>{
       const {data}=await api.post('/videos/disk-preview',{paths:picked})
       await jobs()
-      setPlan(data);setTargets(Object.fromEntries(data.subs.map(s=>[s.path,s.target?'file:'+s.target:s.targetId?'id:'+s.targetId:''])))
+      setPlan(data);setTargets(Object.fromEntries(data.subs.map(s=>[s.path,subtitleTarget && !data.movies.length?'id:'+subtitleTarget.id:s.target?'file:'+s.target:s.targetId?'id:'+s.targetId:''])))
       setNames(Object.fromEntries(data.movies.filter(m=>m.folder && needsFolder(m)).map(m=>[m.folder,last(m.folder)])))
       setLabels({});setStep('preview')
     })
@@ -82,7 +82,7 @@ export default function ScanImportModal({folders,onClose,onSuccess}){
     })
   }
   return <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-2 sm:p-5">
-    <section role="dialog" aria-label="从服务器导入" className="bg-dark-900 text-white rounded-2xl w-full max-w-3xl flex flex-col border border-dark-700 shadow-2xl" style={{height:'min(86dvh,740px)'}}>
+    <section role="dialog" aria-label="从服务器导入" className="ss-import bg-dark-900 text-white rounded-2xl w-full max-w-3xl flex flex-col border border-dark-700 shadow-2xl" style={{height:step==='preview'?'auto':'min(86dvh,740px)',maxHeight:'90dvh'}}>
       <header className="px-4 py-4 border-b border-dark-700 flex items-center gap-3">
         <h2 className="font-semibold flex-1">{repair?'重新关联原片':step==='preview'?'确认导入':step==='jobs'?'导入任务':'从服务器导入'}</h2>
         {step==='browse'&&!repair&&<button className={btn} onClick={()=>{setSummary('');setStep('jobs')}}>导入任务</button>}
@@ -91,6 +91,7 @@ export default function ScanImportModal({folders,onClose,onSuccess}){
       {error&&<p role="alert" className="text-red-300 text-sm p-3 break-all">{error}</p>}
       {step==='browse'&&<>
         <div className="px-4 py-3 space-y-3">
+          {subtitleTarget && <p className="text-xs text-gray-300">仅勾选字幕时，默认关联《{subtitleTarget.label}》</p>}
           <div className="text-sm flex gap-2 flex-wrap break-all">
             <button disabled={busy} onClick={()=>browse('')}>服务器媒体目录</button>
             {dir&&dir.split('/').map((part,i,a)=><button key={i} disabled={busy} onClick={()=>browse(a.slice(0,i+1).join('/'))}> / {part}</button>)}
@@ -135,13 +136,13 @@ export default function ScanImportModal({folders,onClose,onSuccess}){
           </div>}
           {loose&&folder==='new'&&folders.some(f=>f.name===name.trim())&&<p className="text-amber-300">将合并到已有同名文件夹</p>}
           {plan.movies.map(m=><p className="break-all text-gray-300" key={m.path}>{m.path} · {m.restore?<span className="text-amber-300">{m.changed?'回收站中的原片已被替换，请先恢复并重新关联':m.restoreTo?'在回收站中，确认后恢复至「'+m.restoreTo+'」':'原文件夹在回收站中，确认后仅恢复所选影片至上方目标文件夹'}</span>:m.existing?'已导入，跳过原片':size(m.size)}</p>)}
-          {plan.subs.length>0&&<p className="text-gray-400">已关联且未更改的字幕会自动跳过。填写新名称可更新已有字幕。</p>}
+          {plan.subs.length>0&&<p className="text-gray-400">检查字幕对应的影片。已关联的字幕会自动跳过，填写新名称可更新。</p>}
           {plan.subs.map(s=><div key={s.path} className="bg-dark-800 rounded-xl p-3 space-y-2">
             <p className="break-all">{s.path}</p>
             <select aria-label="关联影片" className={field+' w-full'} value={targets[s.path]||''} onChange={e=>setTargets({...targets,[s.path]:e.target.value})}>
               <option value="">请选择关联影片</option>
               {plan.movies.map(m=><option key={m.path} value={'file:'+m.path}>{m.path}</option>)}
-              {tasks.videos.map(v=><option key={v.id} value={'id:'+v.id}>电影库 · {v.title} #{v.id}</option>)}
+              {tasks.videos.map(v=><option key={v.id} value={'id:'+v.id}>片库 · {v.id===subtitleTarget?.id?subtitleTarget.label:v.title} #{v.id}</option>)}
               <option value="skip">不导入这条字幕</option>
             </select>
             <input className={field+' w-full'} placeholder="字幕名称（留空自动识别）" value={labels[s.path]||''} onChange={e=>setLabels({...labels,[s.path]:e.target.value})}/>

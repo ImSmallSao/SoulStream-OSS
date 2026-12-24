@@ -88,6 +88,13 @@ function init() {
       UNIQUE(room_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS watch_history (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      position REAL NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, video_id)
+    );
     CREATE TABLE IF NOT EXISTS chat_messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       room_id INTEGER,
@@ -156,6 +163,10 @@ function init() {
   ensureColumn(database, 'videos', 'transcode_progress', 'INTEGER DEFAULT 0');
   ensureColumn(database, 'videos', 'folder_id', 'INTEGER');
 
+  ensureColumn(database, 'rooms', 'partner_id', 'INTEGER');
+  ensureColumn(database, 'rooms', 'auto_wait', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(database, 'videos', 'display_title', 'TEXT');
+  ensureColumn(database, 'videos', 'nfo_title', 'TEXT');
   ensureColumn(database, 'rooms', 'allow_seek', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(database, 'folders', 'deleted_at', 'DATETIME');
   ensureColumn(database, 'videos', 'deleted_at', 'DATETIME');

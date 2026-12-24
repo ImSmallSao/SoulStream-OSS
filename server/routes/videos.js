@@ -205,8 +205,34 @@ router.post('/folders/purge',authMiddleware,async(req,res)=>{
 
 // ============ 视频 API ============
 
+const movieInfo=require('../movieInfo')
+router.get('/:id/art',authMiddleware,(req,res)=>{
+  const db=getDb()
+  const video=db.prepare("SELECT id FROM library_videos WHERE id=? AND status='ready'").get(req.params.id)
+  const art=video && movieInfo.sidecars(db,video.id,true).art
+  if(!art)return res.sendStatus(404)
+  res.set('Cache-Control','private, max-age=60')
+  res.set('X-Content-Type-Options','nosniff')
+  const fd=movieInfo.openLocal(art,12*1024*1024)
+  if(fd===null)return res.sendStatus(404)
+  res.type(path.extname(art))
+  require('node:stream').pipeline(fs.createReadStream(null,{fd}),res,()=>{})
+
+})
+
+router.patch('/:id/title',authMiddleware,(req,res)=>{
+  const db=getDb()
+  const v=db.prepare('SELECT owner_id FROM library_videos WHERE id=?').get(req.params.id)
+  if(!v)return res.sendStatus(404)
+  if(v.owner_id!==req.userId && req.userRole!=='admin')return res.sendStatus(403)
+  const title=req.body?.title
+  if(typeof title!=='string' || title.length>150)return res.sendStatus(400)
+  db.prepare('UPDATE videos SET display_title=? WHERE id=?').run(title.trim()||null,req.params.id)
+  res.json({success:true})
+})
+
 // 视频列表
-router.get('/', authMiddleware, (req, res) => {
+router.get('/', authMiddleware, async (req, res) => {
   const db = getDb();
   const page = parseInt(req.query.page) || 1;
   const limit = parseInt(req.query.limit) || 20;
@@ -215,10 +241,11 @@ router.get('/', authMiddleware, (req, res) => {
   const folderId = req.query.folderId ? parseInt(req.query.folderId) : null;
 
   let query = `
-    SELECT v.*, u.username as owner_name, f.name as folder_name
+    SELECT v.*, u.username as owner_name, f.name as folder_name, h.position
     FROM library_videos v
     JOIN users u ON v.owner_id = u.id
     LEFT JOIN folders f ON v.folder_id = f.id
+    LEFT JOIN watch_history h ON h.video_id=v.id AND h.user_id=?
     WHERE v.status = 'ready'
   `;
   let countQuery = `SELECT COUNT(*) as count FROM library_videos WHERE status = 'ready'`;
@@ -231,15 +258,17 @@ router.get('/', authMiddleware, (req, res) => {
   }
 
   if (keyword) {
-    query += ` AND (v.title LIKE ? OR v.description LIKE ?)`;
-    countQuery += ` AND (title LIKE ? OR description LIKE ?)`;
-    params.push(`%${keyword}%`, `%${keyword}%`);
+    await movieInfo.indexTitles(db)
+    query += ` AND (v.title LIKE ? OR v.description LIKE ? OR v.display_title LIKE ? OR v.nfo_title LIKE ?)`;
+    countQuery += ` AND (title LIKE ? OR description LIKE ? OR display_title LIKE ? OR nfo_title LIKE ?)`;
+    params.push(...Array(4).fill(`%${keyword}%`));
   }
 
-  query += ` ORDER BY v.created_at DESC LIMIT ? OFFSET ?`;
+  query += ` ORDER BY v.created_at DESC, v.id DESC LIMIT ? OFFSET ?`;
   params.push(limit, offset);
 
-  const videos = db.prepare(query).all(...params);
+  const videos = db.prepare(query).all(req.userId, ...params);
+  for (const video of videos) movieInfo.decorate(db, video);
   const countParams = [...params];
   countParams.pop();
   countParams.pop();
@@ -322,7 +351,31 @@ router.initDisk = (root) => {
     prepare:prepareVideo
   });
   disk.register(diskRouter);
+  movieInfo.initialize(getDb(),root)
   disk.start();
+  // Only resume work that was already accepted before the restart. The disk
+  // importer has its own queue for read-only external originals.
+  const db=getDb()
+  const pending=db.prepare(`SELECT v.id FROM videos v
+    WHERE v.status='processing' AND v.deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM disk_sources d WHERE d.video_id=v.id)
+    ORDER BY v.id`).all()
+  if (pending.length) setImmediate(async () => {
+    for (const {id} of pending) {
+      const file=path.join(UPLOAD_DIR,String(id),'original.mp4')
+      try {
+        if (await fs.promises.realpath(file)!==file || !(await fs.promises.stat(file)).isFile())
+          throw Error('Invalid original')
+        await prepareVideo(id,file)
+      } catch {
+        db.prepare("UPDATE videos SET status='error' WHERE id=? AND status='processing'").run(id)
+        console.warn('[Media] 无法恢复影片入库',id)
+        continue
+      }
+      await require('../subtitles').update(file,[],path.join(STREAM_DIR,String(id)))
+        .catch(()=>console.warn('[Subtitle] 无法恢复字幕',id))
+    }
+  })
   return disk;
 };
 
@@ -399,11 +452,14 @@ const writing=new Set()
 function trackUpload(req,res,next){
   if(!/^\d+$/.test(req.params.id))return res.sendStatus(400)
   const id=Number(req.params.id)
-  if(!getDb().prepare('SELECT 1 FROM library_videos WHERE id=? AND owner_id=?').get(id,req.userId))
+  if(!getDb().prepare("SELECT 1 FROM library_videos WHERE id=? AND owner_id=? AND status='pending' AND file_path IS NULL").get(id,req.userId))
     return res.sendStatus(404)
+  if([...writing].some(w=>w.id===id))return res.status(409).json({message:'正在写入分片，请稍后重试'})
   const token={id}
   writing.add(token)
-  res.once('close',()=>writing.delete(token))
+  req.releaseUpload=()=>writing.delete(token)
+  res.once('close',()=>{if(!token.merging)req.releaseUpload()})
+  req.beginMerge=()=>{token.merging=true}
   next()
 }
 router.post('/:id/chunk', authMiddleware, trackUpload, upload.single('chunk'), (req, res) => {
@@ -459,44 +515,36 @@ router.post('/:id/finalize', authMiddleware, trackUpload, async (req, res) => {
   if (total>MAX_UPLOAD_MB*1024*1024)
     return res.status(413).json({message:'文件超出上传限制'});
 
-  // 流式合并文件
-  const mergedPath = path.join(videoDir, 'original.mp4');
-  const output = fs.createWriteStream(mergedPath);
-
-  let currentIndex = 0;
-
-  function writeNext() {
-    if (currentIndex >= chunks.length) {
-      output.end();
-      return;
-    }
-    const chunkPath = path.join(videoDir, chunks[currentIndex]);
-    const input = fs.createReadStream(chunkPath);
-    input.pipe(output, { end: false });
-    input.on('end', () => {
-      fs.unlinkSync(chunkPath);
-      currentIndex++;
-      writeNext();
-    });
-    input.on('error', (err) => {
-      console.error('[Merge] error:', err);
-      output.destroy(err);
-    });
+  if ((req.body?.totalChunks !== undefined && req.body.totalChunks !== chunks.length) ||
+      (req.body?.size !== undefined && req.body.size !== total))
+    return res.status(400).json({message:'分片数量或总大小不符，请重新上传'})
+  if(video.status!=='pending' || video.file_path)
+    return res.status(409).json({message:'该影片已提交'})
+  const mergedPath=path.join(videoDir,'original.mp4')
+  const temporary=mergedPath+'.partial'
+  const disk=fs.statfsSync(videoDir)
+  if(disk.bavail*disk.bsize<total)
+    return res.status(507).json({message:'合并空间不足，分片已保留'})
+  const {pipeline}=require('node:stream/promises')
+  async function* parts(){
+    for(const name of chunks) yield* fs.createReadStream(path.join(videoDir,name))
   }
-
-  writeNext();
-
-  await new Promise((resolve, reject) => {
-    output.on('finish', resolve);
-    output.on('error', reject);
-  });
+  req.beginMerge()
+  try {
+    await pipeline(parts(),fs.createWriteStream(temporary))
+    if((await fs.promises.stat(temporary)).size!==total)throw Error('分片长度异常')
+    await fs.promises.rename(temporary,mergedPath)
+  }catch(e){
+    await fs.promises.rm(temporary,{force:true}).catch(()=>{})
+    return res.status(500).json({message:'合并失败，分片已保留，请检查磁盘空间'})
+  }finally{req.releaseUpload()}
 
   // 更新文件信息
   const stats = fs.statSync(mergedPath);
   db.prepare('UPDATE videos SET file_path = ?, file_size = ?, filename = ?, status = ?, transcode_progress = ? WHERE id = ?')
     .run(mergedPath, stats.size, 'original.mp4', 'processing', 0, videoId);
 
-  // 异步触发转码
+  for(const name of chunks) fs.promises.unlink(path.join(videoDir,name)).catch(()=>{})
   setImmediate(() => {
     prepareVideo(videoId,mergedPath).catch(console.error);
     require('../subtitles').update(mergedPath,[],path.join(STREAM_DIR,String(videoId)))
@@ -521,13 +569,14 @@ async function prepareVideo(id,input) {
     if(!video?.width || !(duration>0))throw Error('无法识别影片时长或尺寸')
     let poster=null
     try {
-      const filter=plan(video)[0].filter.replace(/^scale=[^,]+/,'scale=480:-2')
-      await run('ffmpeg',['-nostdin','-v','error',...inputFlags(input),'-ss',String(Math.min(5,duration/3)),
-        '-i',input,'-map','0:v:0','-frames:v','1','-vf',filter,'-y',path.join(dir,'poster.jpg')],{timeout:20000})
+      const filter=plan(video)[0].filter.replace(/^scale=[^,]+/,`scale=${Math.min(1280,video.width)}:-2`)
+      await run('ffmpeg',['-nostdin','-v','error',...inputFlags(input),'-ss',String(duration*.16),
+        '-i',input,'-map','0:v:0','-frames:v','1','-vf',filter,'-q:v','3','-y',path.join(dir,'poster.jpg')],{timeout:20000})
       if(fs.existsSync(path.join(dir,'poster.jpg')))poster='/streams/'+id+'/poster.jpg'
     } catch(e) {console.warn('[Poster]',id,e.message)}
-    db.prepare("UPDATE videos SET status='ready',duration=?,resolution=?,poster_url=?,hls_path=NULL,transcode_progress=0 WHERE id=?")
-      .run(duration,video.width+'x'+video.height,poster,id)
+    const nfoTitle=movieInfo.sidecars(db,id,true).title || ''
+    db.prepare("UPDATE videos SET status='ready',duration=?,resolution=?,poster_url=?,nfo_title=?,hls_path=NULL,transcode_progress=0 WHERE id=?")
+      .run(duration,video.width+'x'+video.height,poster,nfoTitle,id)
   }catch(e){
     db.prepare("UPDATE videos SET status='error' WHERE id=?").run(id)
     throw e

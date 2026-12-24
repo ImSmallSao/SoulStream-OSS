@@ -50,7 +50,7 @@ export default function AdminVideos() {
   }
 
   const handleDelete = async (video) => {
-    if (!confirm(`确定删除视频 "${video.title}"? 将删除片库记录和关联播放文件，外部媒体目录内的原片和字幕会保留。`)) return
+    if (!confirm(`将「${video.title}」移入回收站？原片和字幕会保留。`)) return
     setAction(`del-${video.id}`, true)
     try {
       await adminApi.deleteVideo(video.id)

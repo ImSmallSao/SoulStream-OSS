@@ -1,3 +1,4 @@
+for (const key of ['FFMPEG_DIR','LIVE_CACHE_MIB','LIVE_MAX_WORKERS','LIVE_PREFETCH_SECONDS']) delete process.env[key]
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -66,4 +67,15 @@ test('两端独立，弱网降档，稳定后逐级回升',async()=>{
   assert.equal(b({...good,now:30000}),2)
   assert.equal(b({...good,now:32000,mbps:8}),1)
   assert.equal(b({stall:true}),0)
+})
+
+test('暂停或拖动期间不累计稳定时间，保留当前流畅档',async()=>{
+  const {controller}=await import('../web/src/components/VideoPlayer/adaptive.mjs')
+  const choose=controller()
+  const good={elapsed:2,buffer:15,mbps:25}
+  assert.equal(choose({stall:true}),0)
+  assert.equal(choose({...good,now:0}),0)
+  assert.equal(choose({reset:true}),0)
+  assert.equal(choose({...good,now:35000}),0)
+  assert.equal(choose({...good,now:65000}),1)
 })

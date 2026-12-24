@@ -1,17 +1,18 @@
 import { HashRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { useAuthStore } from './stores/authStore'
-import AppLayout from './components/Layout/AppLayout'
 import LoginPage from './pages/LoginPage'
 import HomePage from './pages/HomePage'
-import RoomPage from './pages/RoomPage'
+import {lazy,Suspense} from 'react'
 import ChangePasswordPage from './pages/ChangePasswordPage'
-import AdminDashboard from './pages/admin/AdminDashboard'
-import AdminUsers from './pages/admin/AdminUsers'
-import AdminInvites from './pages/admin/AdminInvites'
-import AdminVideos from './pages/admin/AdminVideos'
-import AdminRooms from './pages/admin/AdminRooms'
-import AdminSettings from './pages/admin/AdminSettings'
-import AdminAudit from './pages/admin/AdminAudit'
+const AdminDashboard=lazy(()=>import('./pages/admin/AdminDashboard'))
+const AdminUsers=lazy(()=>import('./pages/admin/AdminUsers'))
+const AdminInvites=lazy(()=>import('./pages/admin/AdminInvites'))
+const AdminVideos=lazy(()=>import('./pages/admin/AdminVideos'))
+const AdminRooms=lazy(()=>import('./pages/admin/AdminRooms'))
+const AdminSettings=lazy(()=>import('./pages/admin/AdminSettings'))
+const AdminAudit=lazy(()=>import('./pages/admin/AdminAudit'))
+
+const RoomPage=lazy(()=>import('./pages/RoomPage'))
 
 function RequireAuth({ children }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
@@ -37,6 +38,7 @@ function RequireFullAdmin({ children }) {
 function App() {
   return (
     <HashRouter>
+      <Suspense fallback={<div role="status" className="min-h-screen grid place-items-center text-sm text-gray-400">正在加载…</div>}>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/change-password" element={
@@ -46,9 +48,7 @@ function App() {
         } />
         <Route path="/" element={
           <RequireAuth>
-            <AppLayout>
-              <HomePage />
-            </AppLayout>
+            <HomePage />
           </RequireAuth>
         } />
         <Route path="/room/:roomId" element={
@@ -70,6 +70,7 @@ function App() {
 
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      </Suspense>
     </HashRouter>
   )
 }

@@ -1,13 +1,13 @@
-export default function RoomMemberList({ members, currentUserId, hostId }) {
+export default function RoomMemberList({ onlineMembers, currentUserId }) {
   return (
     <div className="bg-dark-800 rounded-xl border border-dark-700 overflow-hidden">
       <div className="px-4 py-3 border-b border-dark-700">
-        <h3 className="text-sm font-medium">在线成员 ({members.filter(m => m.is_online).length})</h3>
+        <h3 className="text-sm font-medium">在线成员 ({onlineMembers.length})</h3>
       </div>
       <div className="p-2 space-y-1 max-h-48 overflow-y-auto">
-        {members.map((member, idx) => (
+        {onlineMembers.map((member) => (
           <div
-            key={`${member.user_id}-${idx}`}
+            key={member.user_id}
             className={`flex items-center gap-2 px-3 py-2 rounded-lg ${
               member.user_id === currentUserId ? 'bg-dark-700/50' : ''
             }`}
@@ -16,9 +16,7 @@ export default function RoomMemberList({ members, currentUserId, hostId }) {
               <div className="w-8 h-8 bg-dark-600 rounded-full flex items-center justify-center text-xs font-medium text-white">
                 {member.username?.charAt(0)?.toUpperCase() || '?'}
               </div>
-              {member.is_online && (
-                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-dark-800" />
-              )}
+              <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-dark-800" />
             </div>
             <div className="flex-1 min-w-0">
               <div className="text-sm truncate">

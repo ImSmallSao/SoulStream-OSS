@@ -1,3 +1,4 @@
+import logo from '../logo.svg'
 import { useState, useEffect } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuthStore } from '../stores/authStore'
@@ -69,14 +70,12 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-dark-900 px-4">
+    <div className="ss-login min-h-screen flex items-center justify-center bg-dark-900 px-4">
       <div className="w-full max-w-sm">
         <div className="text-center mb-8">
-          <div className="w-14 h-14 bg-accent rounded-xl flex items-center justify-center mx-auto mb-4">
-            <span className="text-white font-bold text-2xl">S</span>
-          </div>
+          <img alt="" src={logo} width="68" height="68" className="mx-auto mb-3"/>
           <h1 className="text-2xl font-bold mb-1">SoulStream</h1>
-          <p className="text-gray-400 text-sm">与好友同步观影，共享每一刻精彩</p>
+          <p className="text-gray-400 text-sm">两个人，一起看一部电影</p>
         </div>
 
         <div className="bg-dark-800 rounded-2xl p-6 border border-dark-700">
